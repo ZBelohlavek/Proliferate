@@ -16,6 +16,7 @@ import { ComparePanel } from './ui/ComparePanel';
 import { DeckReport } from './ui/DeckReport';
 import { PlaystylePanel } from './ui/PlaystylePanel';
 import { PlayPanel } from './ui/PlayPanel';
+import { usePeople, withPilots } from './ui/people';
 import { useForgeCheck } from './ui/useForgeCheck';
 import { loadProfileAnswers, profileOverrides, saveProfileAnswers, type ProfileAnswer } from './ai/forgeProfile';
 
@@ -23,7 +24,10 @@ type Tab = 'decks' | 'play' | 'simulate' | 'compare' | 'report' | 'playstyle' | 
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('decks');
-  const [decks, setDecks] = useState<SimDeck[]>(loadDecks);
+  const [rawDecks, setDecks] = useState<SimDeck[]>(loadDecks);
+  // Players, their recorded decisions, and the decks given a player's playstyle.
+  const people = usePeople();
+  const decks = useMemo(() => withPilots(rawDecks, people), [rawDecks, people]);
   const [selected, setSelected] = useState<string[]>(() => loadSelected() ?? loadDecks().map((d) => d.id));
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [reportDeck, setReportDeck] = useState<string | null>(null);
@@ -55,7 +59,7 @@ export default function App() {
   /** Results of whichever engine is selected; the two are never mixed. */
   const stats = useBuiltin ? builtin.stats : forge.stats;
 
-  useEffect(() => saveDecks(decks), [decks]);
+  useEffect(() => saveDecks(rawDecks), [rawDecks]);
   useEffect(() => saveSelected(selected), [selected]);
   useEffect(() => saveSettings(settings), [settings]);
 
@@ -201,7 +205,7 @@ export default function App() {
             )}
           </>
         )}
-        {tab === 'play' && <PlayPanel decks={decks} />}
+        {tab === 'play' && <PlayPanel decks={decks} people={people} />}
         {tab === 'simulate' && (
           <SimPanel
             decks={decks}

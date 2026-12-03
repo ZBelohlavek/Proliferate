@@ -2,7 +2,8 @@
 // the hands they keep, what they cast, who they go after, and what they put
 // first when the table is dangerous. Works on one game or on many together.
 
-import type { GameRecord, Intent, Rec, Role, Situation } from './tracker';
+import type { Intent, Role } from './roles';
+import type { GameRecord, Rec, Situation } from './tracker';
 
 export interface Stat {
   label: string;
@@ -54,6 +55,29 @@ export interface ProfileNumbers {
   /** Share of all decisions matching the bot's. */
   botAgreement: number | null;
   roles: Partial<Record<Role, number>>;
+  /** Raw tallies, the person's next to the bot's at the same decisions (see persona.ts). */
+  counts: ProfileCounts;
+}
+
+export interface ProfileCounts {
+  kept: number; keptMin: number; keptMax: number;
+  /** They sent back a hand of 2 lands or fewer, or of 5 or more, that the bot would have kept. */
+  pickyLight: boolean; pickyHeavy: boolean;
+  attackAble: number; attackWent: number; botWent: number;
+  /** Share of their attacks that sent every creature. */
+  allInShare: number;
+  blockAble: number; blocked: number; botBlocked: number;
+  pointed: number; leader: number; botLeader: number; weakest: number; botWeakest: number;
+  grudgeChances: number; grudge: number; botGrudge: number;
+  casts: number; roleCasts: Partial<Record<Role, number>>; botRoleCasts: Partial<Record<Role, number>>;
+  chances: number; responded: number; botResponded: number;
+  keyCasts: number; backed: number;
+  /** Turns a key card was castable with protection in hand. */
+  protectionTurns: number;
+  /** Of those: the key card was held. */
+  heldForProtection: number;
+  /** Key cards cast with protection in hand that could no longer be cast afterwards. */
+  nakedWithProtection: number;
 }
 
 type ActionRec = Extract<Rec, { k: 'action' }>;
@@ -180,19 +204,26 @@ export function buildProfile(games: GameRecord[]): Profile {
   let grudge = 0;
   let grudgeChances = 0;
   let weakest = 0;
-  const count = (sit: Situation, seat: number) => {
+  const botAim = { leader: 0, grudge: 0, weakest: 0 };
+  /** `botSeat`: who the bot would have pointed the same thing at, if anyone. */
+  const count = (sit: Situation, seat: number, botSeat: number | undefined) => {
     const a = aim(sit, seat);
     if (!a.contest) return;
+    const b = botSeat === undefined ? null : aim(sit, botSeat);
     pointed++;
     if (a.leader) leader++;
     if (a.weakest) weakest++;
+    if (b?.leader) botAim.leader++;
+    if (b?.weakest) botAim.weakest++;
     if (sit.opps.some((v) => v.attackedMe > 0)) {
       grudgeChances++;
       if (a.grudge) grudge++;
+      if (b?.grudge) botAim.grudge++;
     }
   };
-  for (const t of hostile) count(t.sit, t.target!.seat);
-  for (const a of swings) count(a.sit, [...a.sent].sort((x, y) => y.power - x.power)[0].seat);
+  const mainSeat = (sent: { seat: number; power: number }[]) => [...sent].sort((x, y) => y.power - x.power)[0]?.seat;
+  for (const t of hostile) count(t.sit, t.target!.seat, t.bot && !t.bot.own ? t.bot.seat : undefined);
+  for (const a of swings) count(a.sit, mainSeat(a.sent)!, mainSeat(a.bot));
   const ranked = hostile.filter((t) => t.target!.kind === 'perm' && (t.target!.of ?? 0) > 1);
   const topPicks = ranked.filter((t) => t.target!.rank === 1).length;
   {
@@ -316,9 +347,12 @@ export function buildProfile(games: GameRecord[]): Profile {
   const backed = keyCasts.filter((r) => r.backup).length;
   let heldKey = 0;
   let heldWithout = 0;
+  let protectionTurns = 0;
   for (const t of turns.values()) {
     const castable = t.first.options.filter((o) => o.key);
-    if (!castable.length || t.plays.some((p) => p.key)) continue;
+    if (!castable.length) continue;
+    if (t.first.protectionInHand) protectionTurns++;
+    if (t.plays.some((p) => p.key)) continue;
     heldKey++;
     if (!t.first.protectionInHand) heldWithout++;
   }
@@ -367,6 +401,30 @@ export function buildProfile(games: GameRecord[]): Profile {
     sections.push({ title: 'Compared with the bot', summary, stats });
   }
 
+  const botRoleCasts: Partial<Record<Role, number>> = {};
+  for (const { rec } of actions) {
+    const role = rec.bot.startsWith('cast ') ? rec.options.find((o) => `cast ${o.card}` === rec.bot)?.roles[0] : undefined;
+    if (role) botRoleCasts[role] = (botRoleCasts[role] ?? 0) + 1;
+  }
+  const went = able.filter((a) => a.sent.length > 0);
+  const counts: ProfileCounts = {
+    kept: kept.length,
+    keptMin: kept.length ? Math.min(...kept.map((h) => h.lands)) : 0,
+    keptMax: kept.length ? Math.max(...kept.map((h) => h.lands)) : 0,
+    pickyLight: shipped.some((h) => h.botKeep && h.lands <= 2),
+    pickyHeavy: shipped.some((h) => h.botKeep && h.lands >= 5),
+    attackAble: able.length, attackWent: went.length, botWent: able.filter((a) => a.bot.length > 0).length,
+    allInShare: went.length ? went.filter((a) => a.sent.reduce((n, x) => n + x.count, 0) === a.able).length / went.length : 0.5,
+    blockAble: blocks.length, blocked: blocks.filter((b) => b.blocks > 0).length, botBlocked: blocks.filter((b) => b.botBlocks > 0).length,
+    pointed, leader, botLeader: botAim.leader, weakest, botWeakest: botAim.weakest,
+    grudgeChances, grudge, botGrudge: botAim.grudge,
+    casts: casts.length, roleCasts: Object.fromEntries(roleCounts), botRoleCasts,
+    chances: chances.length, responded: responded.length, botResponded: chances.filter((r) => r.bot !== 'pass').length,
+    keyCasts: keyCasts.length, backed,
+    protectionTurns,
+    heldForProtection: heldKey - heldWithout,
+    nakedWithProtection: keyCasts.filter((r) => r.protectionInHand && !r.backup).length,
+  };
   const roles: Partial<Record<Role, number>> = {};
   for (const [r, n] of roleCounts) roles[r] = n / casts.length;
   const d = choice.danger;
@@ -392,6 +450,7 @@ export function buildProfile(games: GameRecord[]): Profile {
       responseRate: rate(responded.length, chances.length),
       botAgreement: rate(agreeCount, decided),
       roles,
+      counts,
     },
   };
 }

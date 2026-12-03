@@ -574,3 +574,10 @@ button.link.danger { color: var(--bad); }
 .decision-table { border-collapse: collapse; font-size: 13px; margin-top: 6px; width: 100%; }
 .decision-table th, .decision-table td { padding: 5px 8px 5px 0; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 .decision-table th { color: var(--muted); font-size: 12.5px; font-weight: 600; width: 46%; }
+.add-player { display: flex; gap: 6px; }
+.add-player input { min-width: 0; width: 150px; }
+.pilot-section { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 4px; }
+.persona-lines { margin: 6px 0 10px; padding-left: 20px; font-size: 13.5px; display: grid; gap: 3px; }
+.pilot-decks { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 4px 16px; margin: 8px 0; font-size: 13.5px; }
+.pilot-deck { display: flex; gap: 8px; align-items: baseline; }
+.pilot-deck input { width: 16px; height: 16px; flex: none; }

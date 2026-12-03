@@ -81,7 +81,7 @@ export function DeckList({ decks, selected, forgeCheck, onToggle, onSetSelected,
                   {deck.url ? <a href={deck.url} target="_blank" rel="noreferrer">{deck.name}</a> : deck.name}
                   <ColorPips colors={deck.colorIdentity} />
                 </div>
-                <div className="deck-sub">{commanderNames(deck)}{why && <span className="muted small"> · {why}</span>}</div>
+                <div className="deck-sub">{commanderNames(deck)}{deck.pilot && <span className="muted small"> · plays like {deck.pilot.name}</span>}{why && <span className="muted small"> · {why}</span>}</div>
                 <div className="deck-meta">
                   <span className={size === 100 ? '' : 'warn'}>{size} cards</span>
                   {deck.issues && deck.issues.length > 0 && (

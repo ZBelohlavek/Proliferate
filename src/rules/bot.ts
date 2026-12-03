@@ -12,6 +12,8 @@ import { cardColors, chargeUse, commanderName, counterMatches, creatureTypes, FO
 import type {
   Action, Agent, Answer, AttackDeclaration, BlockDeclaration, Decision, Perm, PlayerState, PriorityAnswer, StackItem, Target,
 } from './types';
+import type { Persona } from './persona';
+import { cardRoles } from './roles';
 import { deckStyle, type DeckStyle, type Style } from './styles';
 import { comboPlan, missingComboPieces, pieceZones, UPKEEP_WINS, wantedPieces, WINCON_NAMES } from './wincons';
 
@@ -25,6 +27,11 @@ const KIND_TO_US = new Set(['pump', 'protect', 'counters', 'kwCounter', 'untap',
 export interface BotOptions {
   /** How eagerly it attacks: about 0.6 (careful) to 1.5 (reckless). Default: random 0.8–1.3. */
   aggression?: number;
+  /**
+   * A playstyle learned from a person (persona.ts). Left out, the bot uses the pilot of the deck it plays, if it has one.
+   * null: the plain bot, whatever the deck says.
+   */
+  persona?: Persona | null;
 }
 
 type Removal = Extract<Effect, { kind: 'removal' }>;
@@ -226,10 +233,15 @@ export class Bot implements Agent {
   private doomed: number | null = null;
   /** The attacker Reconnaissance should pull out of combat. */
   private reconTarget: number | null = null;
+  /** The playstyle it was given, if any (see BotOptions.persona). */
+  private persona: Persona | null | undefined;
+  /** Times each seat's creatures have attacked us, for a playstyle that holds grudges. */
+  private readonly attackedBy = new Map<number, number>();
 
   constructor(readonly seat: number, seed: number, opts: BotOptions = {}) {
     this.rng = new Rng((seed ^ ((seat + 1) * 0x9e3779b1)) >>> 0);
     this.aggression = opts.aggression ?? 0.8 + this.rng.next() * 0.5;
+    this.persona = opts.persona;
   }
 
   decide(g: Game, d: Decision): Answer {
@@ -237,6 +249,8 @@ export class Bot implements Agent {
     this.plan ??= deckPlan(p);
     if (!this.style) {
       this.style = deckStyle(p.deck);
+      if (this.persona === undefined) this.persona = p.deck.pilot?.persona ?? null;
+      if (this.persona?.aggression !== undefined) this.aggression = this.persona.aggression;
       // Go-wide decks win by attacking with everything: they press harder.
       if (this.is('tokens')) this.aggression *= 1.25;
       // Control decks wait for their moment.
@@ -305,7 +319,44 @@ export class Bot implements Agent {
       if (c.isLand || c.backLand) lands++;
       else if (c.cmc <= 3 && c.effects.some((e) => e.kind === 'mana' || e.kind === 'ramp')) cheapRamp++;
     }
+    const style = this.persona;
+    if (style?.keepMin !== undefined && style.keepMax !== undefined) return lands >= style.keepMin && lands <= style.keepMax && (lands >= 2 || cheapRamp > 0);
     return lands + cheapRamp * 0.5 >= 2.5 && lands >= 2 && lands <= 5;
+  }
+
+  // -------------------------------------------------------------------------
+  // A learned playstyle (persona.ts)
+  // -------------------------------------------------------------------------
+
+  /**
+   * How much more (above 1) or less the playstyle wants to go after `o`: the player furthest ahead, whoever has attacked
+   * us most, the player on the lowest life. 1 without a playstyle.
+   */
+  private lean(g: Game, o: PlayerState): number {
+    const style = this.persona;
+    if (!style || (style.leader === undefined && style.grudge === undefined && style.weakest === undefined)) return 1;
+    const opps = g.players.filter((q) => q.alive && q.seat !== this.seat);
+    if (opps.length < 2) return 1;
+    let lean = 1;
+    if (style.leader !== undefined && opps.every((q) => standing(g, q) <= standing(g, o))) lean *= style.leader;
+    if (style.weakest !== undefined && opps.every((q) => q.life >= o.life) && opps.some((q) => q.life > o.life)) lean *= style.weakest;
+    const hits = this.attackedBy.get(o.seat) ?? 0;
+    if (style.grudge !== undefined && hits > 0 && opps.every((q) => (this.attackedBy.get(q.seat) ?? 0) <= hits)) lean *= style.grudge;
+    return lean;
+  }
+
+  /** A cast score as the playstyle sees it: kinds of card it likes more or less, and key cards held until they can be protected. */
+  private styled(g: Game, p: PlayerState, card: SimCard, fromCommand: boolean, score: number): number | null {
+    const style = this.persona;
+    if (!style) return score;
+    if (style.waitsForProtection && (fromCommand || card.value >= 7) && g.activeSeat === p.seat) {
+      const cost = g.effectiveCost(p, card, fromCommand);
+      const guard = p.hand.filter((c) => c !== card && (cardRoles(c)[0] === 'protection' || cardRoles(c)[0] === 'counter'));
+      // Protection in hand that can't be cast as well this turn, and will fit soon: wait for it.
+      if (guard.length && !guard.some((c) => g.effectiveCost(p, c) + cost <= g.availableMana(p)) && guard.some((c) => g.effectiveCost(p, c) + cost <= g.landCount(p) + 2)) return null;
+    }
+    const liking = style.roles?.[cardRoles(card)[0]];
+    return liking === undefined ? score : score * liking;
   }
 
   private cardScore(g: Game, p: PlayerState, c: SimCard, landsInHand: number): number {
@@ -738,8 +789,9 @@ export class Bot implements Agent {
     }
     // The last piece of a combo or an alternative win the caster already has the rest of.
     if (comboPlan(caster).combos.some((c) => c.pieces.some((g1) => g1.includes(top.card.name)) && c.pieces.every((g1) => g1.includes(top.card.name) || caster.battlefield.some((q) => g1.includes(q.card.name))))) return true;
-    if (top.isCommander || top.card.value >= 9) return this.rng.chance(0.6);
-    if (top.card.value >= 6) return this.rng.chance(0.25);
+    const eager = this.persona?.responds ?? 1;
+    if (top.isCommander || top.card.value >= 9) return this.rng.chance(0.6 * eager);
+    if (top.card.value >= 6) return this.rng.chance(0.25 * eager);
     return false;
   }
 
@@ -853,6 +905,7 @@ export class Bot implements Agent {
       // Kicker {X} (Thieving Skydiver): X only needs to reach the artifact it takes.
       if (card.cost.x > 0 && x < (card.isCreature ? 2 : 3) && !(a.kick && a.card.kicker?.cost.x)) continue;
       let score = this.castScore(g, p, card, fromCommand, x, instantWindow);
+      if (score !== null && this.persona) score = this.styled(g, p, card, fromCommand, score);
       if (score === null) continue;
       score += kick;
       // Cards played from exile or off the top of the library are extra cards; one that is only playable this turn is now or never.
@@ -2190,7 +2243,7 @@ export class Bot implements Agent {
     const killable = opps.find((o) => o.life <= amount);
     if (killable) return killable.seat;
     // Otherwise chip at whoever is closest to dying (to finish them), weighed against who is most dangerous.
-    const score = (o: PlayerState) => boardThreat(g, o) * 0.3 - o.life * 0.5;
+    const score = (o: PlayerState) => boardThreat(g, o) * 0.3 - o.life * 0.5 + (this.lean(g, o) - 1) * 15;
     return opps.reduce((a, b) => (score(b) > score(a) ? b : a)).seat;
   }
 
@@ -2255,6 +2308,7 @@ export class Bot implements Agent {
         if (board === undefined) boards.set(perm.seat, (board = boardThreat(g, g.players[perm.seat])));
         const leader = board > 15 ? 1.2 : 1;
         score = threat(g, perm) * leader;
+        if (this.persona) score *= 1 + 0.4 * (this.lean(g, g.players[perm.seat]) - 1);
         // Fblthp shuffles itself away when targeted: the spell would be wasted.
         if (perm.card.effects.some((f) => f.kind === 'shuffleWhenTargeted')) score *= 0.2;
         if (g.hasKw(perm, 'ward')) score *= 0.6;
@@ -2527,6 +2581,7 @@ export class Bot implements Agent {
     // Combat damage to the monarch takes the crown (rule 724.2), and with it a card every turn.
     if (g.monarch === o.seat) score += 6;
     score -= blockers.reduce((s, b) => s + g.power(b), 0) * 0.3;
+    if (this.persona) score += (this.lean(g, o) - 1) * 20;
     return score;
   }
 
@@ -2568,6 +2623,10 @@ export class Bot implements Agent {
         mainScore = score;
       }
     }
+
+    // A playstyle that holds back: stay home, unless the attack would finish someone.
+    const often = this.persona?.attacks ?? 1;
+    if (often < 1 && mainScore < 100 && !this.rng.chance(often)) return [];
 
     // Keep blockers home if the table could kill us on the crack-back.
     let crackBack = 0;
@@ -2683,6 +2742,12 @@ export class Bot implements Agent {
     const take = (b: Perm) => available.splice(available.indexOf(b), 1);
     const least = (list: Perm[]) => list.reduce((x, y) => (threat(g, y) < threat(g, x) ? y : x));
     const sorted = [...attackers].sort((a, b) => hitDamage(g, b) - hitDamage(g, a));
+    if (this.persona) {
+      for (const a of attackers) this.attackedBy.set(a.seat, (this.attackedBy.get(a.seat) ?? 0) + 1);
+      // A playstyle that takes the damage: no blocks, unless the attack would kill us.
+      const often = this.persona.blocks ?? 1;
+      if (often < 1 && attackers.reduce((s, a) => s + hitDamage(g, a), 0) < d.life && !this.rng.chance(often)) return [];
+    }
     // Phyrexian Obliterator: damaging it costs us that many permanents, so only blockers with no power block it by choice.
     const costly = (a: Perm, b: Perm) => g.power(b) > 0 && a.card.effects.some((e) => e.kind === 'damagedPunish' && e.what === 'sacrifice');
     const canBlock = (b: Perm, a: Perm) => g.canBlock(b, a) && !costly(a, b);

@@ -1202,6 +1202,8 @@ export interface SimDeck {
   archidektBracket?: number | null;
   /** When the deck was last changed on Archidekt (ms), for syncing. */
   archidektUpdatedAt?: number;
+  /** Whose playstyle the bot playing this deck uses (rules/persona.ts). Set from the Play tab's player profiles. */
+  pilot?: import('../rules/persona').Pilot;
   /** Where the deck breaks the Commander deck rules (100 cards, singleton, color identity, commanders), found at import. */
   issues?: string[];
 }
