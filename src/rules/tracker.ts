@@ -15,50 +15,10 @@ import type { Effect, SimCard } from '../engine/types';
 import { Bot, boardThreat, standing, threat } from './bot';
 import type { Game } from './game';
 import type { Action, Answer, AttackDeclaration, BlockDeclaration, Decision, Perm, PlayerState, PriorityAnswer, StackItem, Target } from './types';
+import { cardRoles, intentOf, ROLE_OF, type Intent, type Role } from './roles';
 import { assembledCombo, WINCON_NAMES } from './wincons';
 
-/** What a card is for, read from its classified effects. A card can have several. */
-export type Role = 'wincon' | 'wipe' | 'removal' | 'counter' | 'protection' | 'ramp' | 'draw' | 'tutor' | 'recursion' | 'threat' | 'creature' | 'other';
-/** What a play is trying to do. */
-export type Intent = 'answer' | 'protect' | 'advance' | 'develop' | 'other';
-
-const ROLE_ORDER: Role[] = ['wincon', 'wipe', 'removal', 'counter', 'protection', 'ramp', 'draw', 'tutor', 'recursion', 'threat', 'creature', 'other'];
-const ROLE_OF: Record<string, Role> = {
-  winGame: 'wincon', winIf: 'wincon', winOnEmptyDraw: 'wincon', chargeWin: 'wincon', approach: 'wincon', extraTurn: 'wincon',
-  wipe: 'wipe', landWipe: 'wipe',
-  removal: 'removal', steal: 'removal', pacify: 'removal', sacrificeHalf: 'removal', bountyDestroy: 'removal',
-  counter: 'counter', counterFree: 'counter',
-  protect: 'protection', protectColor: 'protection', deathShield: 'protection', redirect: 'protection', preventNext: 'protection', fog: 'protection', playerHexproof: 'protection',
-  mana: 'ramp', ramp: 'ramp', treasure: 'ramp', extraLand: 'ramp', costReduction: 'ramp', manaBoost: 'ramp',
-  draw: 'draw', wheel: 'draw', wheelAll: 'draw', takeCard: 'draw',
-  tutor: 'tutor',
-  recursion: 'recursion', returnDied: 'recursion', millReanimate: 'recursion',
-  anthem: 'threat', overrun: 'threat', extraCombat: 'threat', tokens: 'threat', tokenCopy: 'threat', drain: 'threat', damagePlayer: 'threat', doubler: 'threat',
-};
-
-/** The roles of a card, most telling first. */
-export function cardRoles(card: SimCard): Role[] {
-  const roles = new Set<Role>();
-  if (WINCON_NAMES.has(card.name)) roles.add('wincon');
-  for (const e of card.effects) {
-    const r = ROLE_OF[e.kind];
-    if (r) roles.add(r);
-    if (e.kind === 'pump' && card.isInstant) roles.add('protection');
-  }
-  if (card.isCreature) roles.add(card.power >= 4 || card.value >= 6 ? 'threat' : 'creature');
-  if (card.isPlaneswalker) roles.add('threat');
-  if (!roles.size) roles.add('other');
-  return ROLE_ORDER.filter((r) => roles.has(r));
-}
-
-export function intentOf(roles: Role[]): Intent {
-  const r = roles[0];
-  if (r === 'wipe' || r === 'removal' || r === 'counter') return 'answer';
-  if (r === 'protection') return 'protect';
-  if (r === 'wincon' || r === 'threat' || r === 'creature') return 'advance';
-  if (r === 'ramp' || r === 'draw' || r === 'tutor' || r === 'recursion') return 'develop';
-  return 'other';
-}
+export { cardRoles, intentOf, type Intent, type Role };
 
 /** One opponent as the person saw them. */
 export interface OppView {
@@ -166,6 +126,8 @@ export interface GameRecord {
   /** A short test game: the number of rounds it was limited to. */
   testRounds: number | null;
   rounds: number;
+  /** Who was playing (see storage.ts players). Games recorded before there were players have none. */
+  player?: string;
   /** 'won', 'lost', 'draw', or 'unfinished' for a game that was left or stopped at its turn limit. */
   outcome: 'won' | 'lost' | 'draw' | 'unfinished' | 'stopped';
   records: Rec[];
@@ -187,7 +149,8 @@ export class Tracker {
   private readonly keyNames: Set<string>;
 
   constructor(readonly seat: number, seed: number, game: Game) {
-    this.shadow = new Bot(seat, seed);
+    // The plain bot, whatever playstyle the deck has been given.
+    this.shadow = new Bot(seat, seed, { persona: null });
     const deck = game.players[seat].deck;
     const all = deck.cards.map((e) => e.card).filter((c) => !c.isLand);
     // The deck's strongest tenth, by the engine's own estimate of each card.

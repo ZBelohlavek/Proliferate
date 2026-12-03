@@ -11,7 +11,8 @@ import { threat } from '../rules/bot';
 import { spreeLabel, type Game } from '../rules/game';
 import { Session } from '../rules/session';
 import type { GameRecord } from '../rules/tracker';
-import { clearDecisionGames, loadDecisionGames, saveDecisionGame } from '../storage';
+import { DEFAULT_PLAYER } from '../storage';
+import type { People } from './people';
 import { STEP_NAMES, type Action, type Decision, type Perm, type PlayerState, type Target } from '../rules/types';
 import { CardFace, cardImage, usePreview } from './BoardView';
 import { ProfileView } from './ProfileView';
@@ -31,6 +32,8 @@ interface Setup {
   opponents: string[];
   /** A short test game for learning how the person plays: stop after this many rounds. 0 plays a full game. */
   testRounds?: number;
+  /** Who is playing: their decisions are recorded under this player. */
+  playerId?: string;
 }
 
 /** Games shorter than this say too little to be worth saving when they are abandoned. */
@@ -39,27 +42,27 @@ const MIN_DECISIONS_TO_SAVE = 6;
 // The game in progress survives switching tabs (but not reloading the page).
 let current: { session: Session; setup: Setup } | null = null;
 
-export function PlayPanel({ decks }: { decks: SimDeck[] }) {
+export function PlayPanel({ decks, people }: { decks: SimDeck[]; people: People }) {
   const [, redraw] = useReducer((x: number) => x + 1, 0);
   const [setup, setSetup] = useState<Setup>(() => current?.setup ?? { deckId: decks[0]?.id ?? '', opponents: ['', '', ''] });
   const [speed, setSpeed] = useState<Speed>('fast');
   const [fx, setFx] = useState<FxLevel>(loadFxLevel);
   const session = current?.session ?? null;
-  const [recorded, setRecorded] = useState<GameRecord[]>(loadDecisionGames);
   const [showProfile, setShowProfile] = useState(false);
+  const known = (id: string | undefined) => (people.players.some((p) => p.id === id) ? id! : people.players[0]?.id ?? DEFAULT_PLAYER.id);
+  /** Whose profile is on screen; follows whoever is playing. */
+  const [viewing, setViewing] = useState(() => known(setup.playerId));
+  /** The game in progress as it will be saved, under whoever started it. */
+  const recordOf = (s: Session): GameRecord => ({ ...s.record(), player: current?.setup.playerId ?? DEFAULT_PLAYER.id });
   /** Keep what the person decided: when a game ends, and when one is left part-way. */
   const keep = (s: Session | null) => {
-    if (s && (s.result || s.tracker.records.length >= MIN_DECISIONS_TO_SAVE)) setRecorded(saveDecisionGame(s.record()));
+    if (s && (s.result || s.tracker.records.length >= MIN_DECISIONS_TO_SAVE)) people.saveGame(recordOf(s));
   };
   const over = !!session?.result;
   useEffect(() => {
     if (over) keep(session);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [over, session]);
-  const clearRecorded = () => {
-    clearDecisionGames();
-    setRecorded([]);
-  };
   /** When (performance.now) the animations on screen finish. */
   const fxUntil = useRef(0);
   const lastStep = useRef(0);
@@ -103,10 +106,17 @@ export function PlayPanel({ decks }: { decks: SimDeck[] }) {
   if (!session) {
     return (
       <>
-        <SetupForm decks={decks} setup={setup} onSetup={setSetup} onStart={() => start(setup)} recorded={recorded.length} showProfile={showProfile} onProfile={setShowProfile} />
+        <SetupForm
+          decks={decks} setup={{ ...setup, playerId: known(setup.playerId) }} people={people} onStart={() => start({ ...setup, playerId: known(setup.playerId) })}
+          onSetup={(next) => {
+            if (next.playerId && next.playerId !== setup.playerId) setViewing(next.playerId);
+            setSetup(next);
+          }}
+          showProfile={showProfile} onProfile={setShowProfile}
+        />
         {showProfile && (
           <section className="panel">
-            <ProfileView games={recorded} onClear={clearRecorded} />
+            <ProfileView people={people} decks={decks} playerId={known(viewing)} onPlayer={setViewing} />
           </section>
         )}
       </>
@@ -126,8 +136,7 @@ export function PlayPanel({ decks }: { decks: SimDeck[] }) {
       fxUntil={fxUntil}
       redraw={redraw}
       onRestart={() => start(current!.setup)}
-      recorded={recorded}
-      onClear={clearRecorded}
+      profile={<ProfileView people={people} decks={decks} playerId={known(viewing)} onPlayer={setViewing} current={recordOf(session)} />}
       onQuit={() => {
         if (!session.result) keep(session);
         current = null;
@@ -146,13 +155,19 @@ interface SetupProps {
   setup: Setup;
   onSetup: (s: Setup) => void;
   onStart: () => void;
-  /** Games with recorded decisions. */
-  recorded: number;
+  people: People;
   showProfile: boolean;
   onProfile: (show: boolean) => void;
 }
 
-function SetupForm({ decks, setup, onSetup, onStart, recorded, showProfile, onProfile }: SetupProps) {
+function SetupForm({ decks, setup, onSetup, onStart, people, showProfile, onProfile }: SetupProps) {
+  const [adding, setAdding] = useState<string | null>(null);
+  const recorded = people.gamesOf(setup.playerId ?? DEFAULT_PLAYER.id).length;
+  const who = people.players.find((p) => p.id === setup.playerId)?.name ?? DEFAULT_PLAYER.name;
+  const addPlayer = () => {
+    if (adding?.trim()) onSetup({ ...setup, playerId: people.addPlayer(adding).id });
+    setAdding(null);
+  };
   const setOpponents = (n: number) => onSetup({ ...setup, opponents: Array.from({ length: n }, (_, i) => setup.opponents[i] ?? '') });
   return (
     <section className="panel">
@@ -165,6 +180,20 @@ function SetupForm({ decks, setup, onSetup, onStart, recorded, showProfile, onPr
         play as plain permanents.
       </p>
       <div className="control-row">
+        <label title="Each player has their own record of decisions and their own profile.">
+          <span>Who is playing</span>
+          {adding === null ? (
+            <select value={setup.playerId} onChange={(e) => (e.target.value === '+' ? setAdding('') : onSetup({ ...setup, playerId: e.target.value }))}>
+              {people.players.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              <option value="+">Add a player…</option>
+            </select>
+          ) : (
+            <span className="add-player">
+              <input autoFocus placeholder="Player's name" value={adding} maxLength={40} onChange={(e) => setAdding(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') addPlayer(); if (e.key === 'Escape') setAdding(null); }} />
+              <button onClick={addPlayer}>{adding.trim() ? 'Add' : 'Cancel'}</button>
+            </span>
+          )}
+        </label>
         <label>
           <span>Your deck</span>
           <select value={setup.deckId} onChange={(e) => onSetup({ ...setup, deckId: e.target.value })}>
@@ -191,7 +220,7 @@ function SetupForm({ decks, setup, onSetup, onStart, recorded, showProfile, onPr
             <span>Bot {i + 1} plays</span>
             <select value={id} onChange={(e) => onSetup({ ...setup, opponents: setup.opponents.map((x, j) => (j === i ? e.target.value : x)) })}>
               <option value="">A random deck</option>
-              {decks.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+              {decks.map((d) => <option key={d.id} value={d.id}>{d.name}{d.pilot ? ` (plays like ${d.pilot.name})` : ''}</option>)}
             </select>
           </label>
         ))}
@@ -200,10 +229,10 @@ function SetupForm({ decks, setup, onSetup, onStart, recorded, showProfile, onPr
         <button className="primary big" onClick={onStart}>{setup.testRounds ? 'Start the test game →' : 'Deal me in →'}</button>
       </div>
       <p className="muted small" style={{ marginTop: 14 }}>
-        Your decisions are recorded as you play: the hands you keep, what you cast, who you target and attack, and what you do first when the table is
-        dangerous. They stay in this browser.{' '}
+        {who}&apos;s decisions are recorded as they play: the hands they keep, what they cast, who they target and attack, and what they do first when the
+        table is dangerous. They stay in this browser unless you export them. A deck can be given a player&apos;s playstyle from their profile.{' '}
         <button className="link" onClick={() => onProfile(!showProfile)}>
-          {showProfile ? 'Hide how you play' : `See how you play (${recorded} game${recorded === 1 ? '' : 's'} recorded)`}
+          {showProfile ? 'Hide player profiles' : `Player profiles and deck playstyles (${recorded} game${recorded === 1 ? '' : 's'} recorded for ${who})`}
         </button>
       </p>
     </section>
@@ -224,11 +253,11 @@ interface TableProps {
   redraw: () => void;
   onRestart: () => void;
   onQuit: () => void;
-  recorded: GameRecord[];
-  onClear: () => void;
+  /** The player profile, shown once the game is over. */
+  profile: React.ReactNode;
 }
 
-function Table({ session, speed, onSpeed, fx, onFx, fxUntil, redraw, onRestart, onQuit, recorded, onClear }: TableProps) {
+function Table({ session, speed, onSpeed, fx, onFx, fxUntil, redraw, onRestart, onQuit, profile }: TableProps) {
   const g = session.game;
   const d = session.pending;
   const me = g.players[ME];
@@ -429,7 +458,7 @@ function Table({ session, speed, onSpeed, fx, onFx, fxUntil, redraw, onRestart, 
 
           {session.result && (
             <section className="panel">
-              <ProfileView games={recorded} current={session.record()} onClear={onClear} />
+              {profile}
             </section>
           )}
 

@@ -1,7 +1,9 @@
 // The decision tracker (rules/tracker.ts) and the profile built from it (rules/profile.ts).
 
 import { describe, expect, it } from 'vitest';
-import { Bot } from '../src/rules/bot';
+import type { SimCard, SimDeck } from '../src/engine/types';
+import { Bot, type BotOptions } from '../src/rules/bot';
+import { describePersona, personaFrom } from '../src/rules/persona';
 import { Game } from '../src/rules/game';
 import { buildProfile } from '../src/rules/profile';
 import { Session } from '../src/rules/session';
@@ -130,5 +132,65 @@ describe('player profile', () => {
     const p = buildProfile([]);
     expect(p.decisions).toBe(0);
     expect(p.headline).toEqual([]);
+  });
+});
+
+describe('playstyles learned from a profile', () => {
+  const botFor = (s: Session, d: Decision) => s.game.readOnly(() => new Bot(0, 62).decide(s.game, d));
+  const passive = () => [61, 63, 65].map((seed) => play(seed, { testRounds: 10 }, (s, d) => (d.kind === 'attackers' ? [] : botFor(s, d))).record());
+
+  it('leaves every dial alone when too little is recorded', () => {
+    expect(personaFrom(buildProfile([]).numbers)).toEqual({});
+    expect(describePersona({})).toEqual([]);
+  });
+
+  it('turns a player who never attacks into a bot that holds back', () => {
+    const persona = personaFrom(buildProfile(passive()).numbers);
+    expect(persona.attacks).toBeLessThan(0.5);
+    expect(describePersona(persona).join(' ')).toMatch(/Holds its creatures back/);
+  });
+
+  it('a deck given a pilot is played that way, and the plain bot is unchanged', () => {
+    const run = (deck0: SimDeck, seed: number, opts: BotOptions = {}) => {
+      const decks = [deck0, stompyDeck('a'), stompyDeck('b'), stompyDeck('c')];
+      const game = new Game(decks, seed, { maxRounds: 12, log: true });
+      const bots = decks.map((_, seat) => new Bot(seat, seed, seat === 0 ? opts : {}));
+      const flow = game.run();
+      let attacks = 0;
+      for (let next = flow.next(); !next.done; ) {
+        const d = next.value;
+        const a = game.readOnly(() => bots[d.seat].decide(game, d));
+        if (d.kind === 'attackers' && d.seat === 0 && (a as unknown[]).length) attacks++;
+        next = flow.next(a);
+      }
+      return { attacks, log: game.log! };
+    };
+    const plain = stompyDeck('me');
+    const piloted: SimDeck = { ...plain, pilot: { playerId: 'p', name: 'Sam', persona: { attacks: 0.1 } } };
+    let plainAttacks = 0;
+    let pilotedAttacks = 0;
+    for (let seed = 1; seed <= 6; seed++) {
+      const base = run(plain, seed);
+      plainAttacks += base.attacks;
+      pilotedAttacks += run(piloted, seed).attacks;
+      // persona: null plays the piloted deck exactly as the plain bot plays it.
+      expect(run(piloted, seed, { persona: null }).log).toEqual(base.log);
+    }
+    expect(plainAttacks).toBeGreaterThan(10);
+    expect(pilotedAttacks).toBeLessThan(plainAttacks / 2);
+  });
+
+  it('keeps the opening hands its player would', () => {
+    const bot = new Bot(0, 1, { persona: { keepMin: 3, keepMax: 4 } });
+    const s = new Session([stompyDeck('me'), stompyDeck('a')], 3, 0);
+    s.run();
+    const lands = (n: number) => [...Array<SimCard>(n).fill(s.game.players[0].deck.cards[0].card), ...Array<SimCard>(7 - n).fill(s.game.players[0].deck.cards[1].card)];
+    const asks = (n: number) => {
+      s.game.players[0].hand = lands(n);
+      return bot.decide(s.game, { kind: 'confirm', seat: 0, reason: 'mulligan', prompt: '' });
+    };
+    expect(asks(2)).toBe(true); // mulligan
+    expect(asks(3)).toBe(false);
+    expect(asks(5)).toBe(true);
   });
 });

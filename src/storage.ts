@@ -14,6 +14,8 @@ const KEYS = {
   selected: 'proliferate.selected.v1',
   settings: 'proliferate.settings.v1',
   decisions: 'proliferate.decisions.v1',
+  players: 'proliferate.players.v1',
+  pilots: 'proliferate.pilots.v1',
 };
 
 function read<T>(key: string, fallback: T): T {
@@ -46,16 +48,28 @@ export const loadStats = () => read<Stats>(KEYS.stats, emptyStats());
 export const saveStats = (stats: Stats) => write(KEYS.stats, stats);
 export const loadBuiltinStats = () => read<Stats>(KEYS.builtinStats, emptyStats());
 export const saveBuiltinStats = (stats: Stats) => write(KEYS.builtinStats, stats);
+/** Someone who plays on the Play tab and has their own record of decisions. */
+export interface Player {
+  id: string;
+  name: string;
+}
+/** The player games belong to when they were recorded before there were players. */
+export const DEFAULT_PLAYER: Player = { id: 'me', name: 'Me' };
+export function loadPlayers(): Player[] {
+  const players = read<Player[]>(KEYS.players, []);
+  return players.length ? players : [DEFAULT_PLAYER];
+}
+export const savePlayers = (players: Player[]) => write(KEYS.players, players);
+
 /** Decisions recorded in games played on the Play tab (see rules/tracker.ts), newest last. */
 export const loadDecisionGames = () => read<GameRecord[]>(KEYS.decisions, []);
-const MAX_DECISION_GAMES = 60;
-/** Add a game's record, or replace the one saved earlier for the same game. */
-export function saveDecisionGame(game: GameRecord): GameRecord[] {
-  const games = [...loadDecisionGames().filter((g) => g.id !== game.id), game].slice(-MAX_DECISION_GAMES);
-  write(KEYS.decisions, games);
-  return games;
-}
-export const clearDecisionGames = () => write(KEYS.decisions, []);
+/** Games kept per player. */
+export const MAX_DECISION_GAMES = 40;
+export const saveDecisionGames = (games: GameRecord[]) => write(KEYS.decisions, games);
+
+/** Which player's playstyle each deck's bot uses: deck id to player id. */
+export const loadPilots = () => read<Record<string, string>>(KEYS.pilots, {});
+export const savePilots = (pilots: Record<string, string>) => write(KEYS.pilots, pilots);
 export const loadSelected = () => read<string[] | null>(KEYS.selected, null);
 export const saveSelected = (ids: string[]) => write(KEYS.selected, ids);
 
