@@ -163,6 +163,8 @@ interface FxOptions {
   me: number;
   /** Short player names, by seat. */
   names: string[];
+  /** A test game that stops at a round limit: reaching it is the end of the test, not a draw. */
+  testGame?: boolean;
 }
 
 /**
@@ -205,7 +207,8 @@ function play(fx: Fx, a: Snapshot, b: Snapshot, g: Game, opts: FxOptions) {
   // Turn and game over banners first: they frame everything else.
   if (b.over && !a.over) {
     const won = g.winner === me;
-    fx.banner(won ? 'Victory' : g.winner === null ? 'Draw' : 'Defeat', won ? 'You win the game' : g.winner === null ? 'Nobody wins' : `${names[g.winner!]} wins`, won ? 'win' : 'lose', 2.2);
+    if (opts.testGame && g.winner === null && g.players[me].alive) fx.banner('Test game over', 'See how you played below', 'win', 2.2);
+    else fx.banner(won ? 'Victory' : g.winner === null ? 'Draw' : 'Defeat', won ? 'You win the game' : g.winner === null ? 'Nobody wins' : `${names[g.winner!]} wins`, won ? 'win' : 'lose', 2.2);
   } else if (b.round >= 1 && (b.activeSeat !== a.activeSeat || b.round !== a.round)) {
     fx.banner(b.activeSeat === me ? 'Your turn' : `${names[b.activeSeat]}'s turn`, `Round ${Math.max(1, b.round)}`, b.activeSeat === me ? 'mine' : 'theirs', 1);
   }

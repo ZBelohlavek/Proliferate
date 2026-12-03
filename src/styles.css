@@ -563,3 +563,14 @@ button.link.danger { color: var(--bad); }
   .play .board-card.tapped:not(.land) .card-face { left: 19px; top: -19px; }
   .play .hand-mat .board-card, .play .hand-mat .board-card .card-face { width: 112px; height: 156px; }
 }
+
+/* ---------- How you play (decision profile) ---------- */
+.test-badge { margin-left: 8px; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700; color: var(--accent); border: 1px solid var(--accent); }
+.player-profile .panel-head .control-row { align-items: center; }
+.profile-headline { margin: 10px 0 4px; padding-left: 20px; display: grid; gap: 5px; font-size: 14px; }
+.profile-sections { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 8px 28px; margin-top: 10px; }
+.profile-section h3 { margin: 12px 0 4px; font-size: 14.5px; }
+.profile-section p { margin: 4px 0; font-size: 13.5px; }
+.decision-table { border-collapse: collapse; font-size: 13px; margin-top: 6px; width: 100%; }
+.decision-table th, .decision-table td { padding: 5px 8px 5px 0; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.decision-table th { color: var(--muted); font-size: 12.5px; font-weight: 600; width: 46%; }

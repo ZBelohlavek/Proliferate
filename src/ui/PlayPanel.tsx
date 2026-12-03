@@ -10,8 +10,11 @@ import { describeProtection } from '../engine/classifyCombat';
 import { threat } from '../rules/bot';
 import { spreeLabel, type Game } from '../rules/game';
 import { Session } from '../rules/session';
+import type { GameRecord } from '../rules/tracker';
+import { clearDecisionGames, loadDecisionGames, saveDecisionGame } from '../storage';
 import { STEP_NAMES, type Action, type Decision, type Perm, type PlayerState, type Target } from '../rules/types';
 import { CardFace, cardImage, usePreview } from './BoardView';
+import { ProfileView } from './ProfileView';
 import { commanderNames } from './format';
 import { cardKey, loadFxLevel, saveFxLevel, useTableFx, type FxLevel } from './tableFx';
 
@@ -26,7 +29,12 @@ interface Setup {
   deckId: string;
   /** Deck id per bot, or '' for a random deck. */
   opponents: string[];
+  /** A short test game for learning how the person plays: stop after this many rounds. 0 plays a full game. */
+  testRounds?: number;
 }
+
+/** Games shorter than this say too little to be worth saving when they are abandoned. */
+const MIN_DECISIONS_TO_SAVE = 6;
 
 // The game in progress survives switching tabs (but not reloading the page).
 let current: { session: Session; setup: Setup } | null = null;
@@ -37,6 +45,21 @@ export function PlayPanel({ decks }: { decks: SimDeck[] }) {
   const [speed, setSpeed] = useState<Speed>('fast');
   const [fx, setFx] = useState<FxLevel>(loadFxLevel);
   const session = current?.session ?? null;
+  const [recorded, setRecorded] = useState<GameRecord[]>(loadDecisionGames);
+  const [showProfile, setShowProfile] = useState(false);
+  /** Keep what the person decided: when a game ends, and when one is left part-way. */
+  const keep = (s: Session | null) => {
+    if (s && (s.result || s.tracker.records.length >= MIN_DECISIONS_TO_SAVE)) setRecorded(saveDecisionGame(s.record()));
+  };
+  const over = !!session?.result;
+  useEffect(() => {
+    if (over) keep(session);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [over, session]);
+  const clearRecorded = () => {
+    clearDecisionGames();
+    setRecorded([]);
+  };
   /** When (performance.now) the animations on screen finish. */
   const fxUntil = useRef(0);
   const lastStep = useRef(0);
@@ -72,11 +95,23 @@ export function PlayPanel({ decks }: { decks: SimDeck[] }) {
     const seats = [mine, ...s.opponents.map((id) => decks.find((d) => d.id === id) ?? pool[Math.floor(Math.random() * pool.length)])];
     const names = seats.map((d, i) => (i === ME ? 'You (P1)' : `${d.name} (P${i + 1})`));
     const seed = (Math.random() * 2 ** 32) >>> 0;
-    current = { session: new Session(seats, seed, ME, { names, maxRounds: 200, startSeat: Math.floor(Math.random() * seats.length) }), setup: s };
+    if (session && !session.result) keep(session);
+    current = { session: new Session(seats, seed, ME, { names, maxRounds: 200, startSeat: Math.floor(Math.random() * seats.length), ...(s.testRounds ? { testRounds: s.testRounds } : {}) }), setup: s };
     redraw();
   };
 
-  if (!session) return <SetupForm decks={decks} setup={setup} onSetup={setSetup} onStart={() => start(setup)} />;
+  if (!session) {
+    return (
+      <>
+        <SetupForm decks={decks} setup={setup} onSetup={setSetup} onStart={() => start(setup)} recorded={recorded.length} showProfile={showProfile} onProfile={setShowProfile} />
+        {showProfile && (
+          <section className="panel">
+            <ProfileView games={recorded} onClear={clearRecorded} />
+          </section>
+        )}
+      </>
+    );
+  }
 
   return (
     <Table
@@ -91,7 +126,10 @@ export function PlayPanel({ decks }: { decks: SimDeck[] }) {
       fxUntil={fxUntil}
       redraw={redraw}
       onRestart={() => start(current!.setup)}
+      recorded={recorded}
+      onClear={clearRecorded}
       onQuit={() => {
+        if (!session.result) keep(session);
         current = null;
         redraw();
       }}
@@ -103,7 +141,18 @@ export function PlayPanel({ decks }: { decks: SimDeck[] }) {
 // Setup
 // ---------------------------------------------------------------------------
 
-function SetupForm({ decks, setup, onSetup, onStart }: { decks: SimDeck[]; setup: Setup; onSetup: (s: Setup) => void; onStart: () => void }) {
+interface SetupProps {
+  decks: SimDeck[];
+  setup: Setup;
+  onSetup: (s: Setup) => void;
+  onStart: () => void;
+  /** Games with recorded decisions. */
+  recorded: number;
+  showProfile: boolean;
+  onProfile: (show: boolean) => void;
+}
+
+function SetupForm({ decks, setup, onSetup, onStart, recorded, showProfile, onProfile }: SetupProps) {
   const setOpponents = (n: number) => onSetup({ ...setup, opponents: Array.from({ length: n }, (_, i) => setup.opponents[i] ?? '') });
   return (
     <section className="panel">
@@ -128,6 +177,13 @@ function SetupForm({ decks, setup, onSetup, onStart }: { decks: SimDeck[]; setup
             {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n} bot{n > 1 ? 's' : ''}{n === 3 ? ' (standard table)' : ''}</option>)}
           </select>
         </label>
+        <label title="A test game stops after its last round and shows what your decisions say about how you play.">
+          <span>Game length</span>
+          <select value={setup.testRounds ?? 0} onChange={(e) => onSetup({ ...setup, testRounds: +e.target.value })}>
+            <option value={0}>Full game</option>
+            {[5, 6, 7, 8, 10].map((n) => <option key={n} value={n}>Test game: first {n} turns</option>)}
+          </select>
+        </label>
       </div>
       <div className="control-row" style={{ marginTop: 12 }}>
         {setup.opponents.map((id, i) => (
@@ -141,8 +197,15 @@ function SetupForm({ decks, setup, onSetup, onStart }: { decks: SimDeck[]; setup
         ))}
       </div>
       <div className="cta" style={{ marginTop: 18 }}>
-        <button className="primary big" onClick={onStart}>Deal me in →</button>
+        <button className="primary big" onClick={onStart}>{setup.testRounds ? 'Start the test game →' : 'Deal me in →'}</button>
       </div>
+      <p className="muted small" style={{ marginTop: 14 }}>
+        Your decisions are recorded as you play: the hands you keep, what you cast, who you target and attack, and what you do first when the table is
+        dangerous. They stay in this browser.{' '}
+        <button className="link" onClick={() => onProfile(!showProfile)}>
+          {showProfile ? 'Hide how you play' : `See how you play (${recorded} game${recorded === 1 ? '' : 's'} recorded)`}
+        </button>
+      </p>
     </section>
   );
 }
@@ -161,9 +224,11 @@ interface TableProps {
   redraw: () => void;
   onRestart: () => void;
   onQuit: () => void;
+  recorded: GameRecord[];
+  onClear: () => void;
 }
 
-function Table({ session, speed, onSpeed, fx, onFx, fxUntil, redraw, onRestart, onQuit }: TableProps) {
+function Table({ session, speed, onSpeed, fx, onFx, fxUntil, redraw, onRestart, onQuit, recorded, onClear }: TableProps) {
   const g = session.game;
   const d = session.pending;
   const me = g.players[ME];
@@ -172,7 +237,7 @@ function Table({ session, speed, onSpeed, fx, onFx, fxUntil, redraw, onRestart, 
   // Animations: compare the table with the last render that changed the game.
   const tableRef = useRef<HTMLDivElement>(null);
   const signature = `${g.log!.length}|${g.stack.length}|${g.step}|${g.activeSeat}|${d ? 'd' : ''}|${session.result ? 'r' : ''}`;
-  useTableFx(tableRef, g, signature, { level: fx, me: ME, names: g.players.map((p) => (p.seat === ME ? 'You' : shortName(p))) }, fxUntil);
+  useTableFx(tableRef, g, signature, { level: fx, me: ME, names: g.players.map((p) => (p.seat === ME ? 'You' : shortName(p))), testGame: session.testRounds !== null }, fxUntil);
 
   // Selections in progress for the current decision.
   const [attacks, setAttacks] = useState<Map<number, number>>(new Map());
@@ -289,7 +354,8 @@ function Table({ session, speed, onSpeed, fx, onFx, fxUntil, redraw, onRestart, 
       {view}
       <section className="panel play-bar">
         <div className="play-bar-turn">
-          <strong>Round {Math.max(1, g.round)}</strong>
+          <strong>Round {Math.max(1, g.round)}{session.testRounds ? ` of ${session.testRounds}` : ''}</strong>
+          {session.testRounds ? <span className="test-badge" title="A short test game: your decisions are being recorded for your play profile.">Test game</span> : null}
           <span className="muted"> · {active.seat === ME ? 'Your turn' : `${shortName(active)}'s turn`}</span>
           <PhaseTrack step={g.step} mine={active.seat === ME} />
         </div>
@@ -349,7 +415,7 @@ function Table({ session, speed, onSpeed, fx, onFx, fxUntil, redraw, onRestart, 
 
           <section className={`panel prompt ${d ? 'waiting' : ''}`}>
             {session.result ? (
-              <GameOver g={g} onRestart={onRestart} onQuit={onQuit} />
+              <GameOver g={g} onRestart={onRestart} onQuit={onQuit} testRounds={session.testRounds} />
             ) : !d ? (
               <span className="muted">The bots are playing…</span>
             ) : (
@@ -360,6 +426,12 @@ function Table({ session, speed, onSpeed, fx, onFx, fxUntil, redraw, onRestart, 
               />
             )}
           </section>
+
+          {session.result && (
+            <section className="panel">
+              <ProfileView games={recorded} current={session.record()} onClear={onClear} />
+            </section>
+          )}
 
           <Mat g={g} p={me} me bind={bind} permState={permState} badge={badge} cardState={cardState}
             target={d?.kind === 'target' && isTarget({ kind: 'player', seat: ME }) ? () => answer({ kind: 'player', seat: ME }) : undefined} />
@@ -595,9 +667,20 @@ function Prompt({ g, d, menu, x, setX, setMenu, answer, bind, attacks, setAttack
   }
 }
 
-function GameOver({ g, onRestart, onQuit }: { g: Game; onRestart: () => void; onQuit: () => void }) {
+function GameOver({ g, onRestart, onQuit, testRounds }: { g: Game; onRestart: () => void; onQuit: () => void; testRounds: number | null }) {
   const won = g.winner === ME;
   const place = g.placements[ME];
+  if (testRounds && g.winner === null && g.players[ME].alive) {
+    return (
+      <div className="prompt-row">
+        <span>
+          <strong>Test game over.</strong> <span className="muted">{testRounds} rounds played. What your decisions say about how you play is below.</span>
+        </span>
+        <button className="primary" onClick={onRestart}>Another test game</button>
+        <button onClick={onQuit}>Change decks</button>
+      </div>
+    );
+  }
   return (
     <div className="prompt-row">
       <span>

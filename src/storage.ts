@@ -2,6 +2,7 @@
 // Everything stays on this computer; nothing is uploaded anywhere.
 
 import type { SimDeck } from './engine/types';
+import type { GameRecord } from './rules/tracker';
 import { emptyStats, type Stats } from './sim/stats';
 import { DEFAULT_PLAYERS, sanitizePodSize } from './sim/pods';
 
@@ -12,6 +13,7 @@ const KEYS = {
   builtinStats: 'proliferate.stats.builtin.v1',
   selected: 'proliferate.selected.v1',
   settings: 'proliferate.settings.v1',
+  decisions: 'proliferate.decisions.v1',
 };
 
 function read<T>(key: string, fallback: T): T {
@@ -44,6 +46,16 @@ export const loadStats = () => read<Stats>(KEYS.stats, emptyStats());
 export const saveStats = (stats: Stats) => write(KEYS.stats, stats);
 export const loadBuiltinStats = () => read<Stats>(KEYS.builtinStats, emptyStats());
 export const saveBuiltinStats = (stats: Stats) => write(KEYS.builtinStats, stats);
+/** Decisions recorded in games played on the Play tab (see rules/tracker.ts), newest last. */
+export const loadDecisionGames = () => read<GameRecord[]>(KEYS.decisions, []);
+const MAX_DECISION_GAMES = 60;
+/** Add a game's record, or replace the one saved earlier for the same game. */
+export function saveDecisionGame(game: GameRecord): GameRecord[] {
+  const games = [...loadDecisionGames().filter((g) => g.id !== game.id), game].slice(-MAX_DECISION_GAMES);
+  write(KEYS.decisions, games);
+  return games;
+}
+export const clearDecisionGames = () => write(KEYS.decisions, []);
 export const loadSelected = () => read<string[] | null>(KEYS.selected, null);
 export const saveSelected = (ids: string[]) => write(KEYS.selected, ids);
 
