@@ -72,6 +72,12 @@ On a sample of 167 widely played Commander cards (`tests/staples.ts`) all but fo
 
 The built-in engine is the default: it plays about 600 times as many games as Forge in the same time (measured on 66 real decks, November 2026), which is what makes win rates and brackets trustworthy. Forge is a slower second opinion for decks where you want every card played exactly as written; on those decks the two engines broadly agree.
 
+## How you play: decision tracking
+
+Every game on the Play tab records what you decide and the table you decided it at (`src/rules/tracker.ts`): the opening hands you keep or send back, what you cast and when, who your removal and attacks are pointed at (the leader, whoever attacked you, the lowest life), your blocks, and what you do first when the table is dangerous. Next to each answer it notes what Proliferate's bot would have done in the same spot.
+
+Pick **Test game: first N turns** under *Game length* for a short game made for this: it stops after its last round and shows **How you play** (`src/rules/profile.ts`, `src/ui/ProfileView.tsx`), a profile in plain sentences with the numbers behind them. The profile can cover one game, all test games, every recorded game or one deck, and the raw decisions download as JSON. Records stay in the browser (`proliferate.decisions.v1`, the last 60 games). The profile describes you; it does not change how the bots play.
+
 ## How Forge simulations work
 
 The dev server converts each deck to a Forge `.dck` file (checking every card against Forge's card list) and runs a pool of `java -jar forge.jar sim … -f commander` processes on balanced random pods. Each process can play several games back to back (`-n`) to skip Forge's ~8-second start-up, with a per-game time limit (`-c`, "Draw after") and an AI personality per player (`-a`). Each game log is parsed for finishing order, cause of death and killer, commander cast round, mulligans and every card cast, and folded into the statistics.

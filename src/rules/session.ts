@@ -7,6 +7,7 @@
 import type { GameResult, SimDeck } from '../engine/types';
 import { Bot, type BotOptions } from './bot';
 import { Game, type Flow, type GameOptions } from './game';
+import { Tracker, type GameRecord } from './tracker';
 import type { Agent, Answer, Decision } from './types';
 
 export interface PlayOptions extends GameOptions {
@@ -33,6 +34,8 @@ export interface SessionOptions extends PlayOptions {
    * is passed for them when they would rarely want it (see `autoPass`).
    */
   fullControl?: boolean;
+  /** A short test game for profiling the person: stop after this many rounds. */
+  testRounds?: number;
 }
 
 /** A game with one person at the table and bots in the other seats. */
@@ -42,6 +45,10 @@ export class Session {
   pending: Decision | null = null;
   result: GameResult | null = null;
   fullControl: boolean;
+  /** What the person has decided so far, and the table each time (see tracker.ts). */
+  readonly tracker: Tracker;
+  readonly testRounds: number | null;
+  private readonly id: string;
   private readonly flow: Flow<GameResult>;
   private readonly agents: (Agent | null)[];
   private started = false;
@@ -49,7 +56,10 @@ export class Session {
   private waiting: Decision | null = null;
 
   constructor(decks: SimDeck[], seed: number, readonly humanSeat: number, opts: SessionOptions = {}) {
-    this.game = new Game(decks, seed, { ...opts, log: true });
+    this.testRounds = opts.testRounds ?? null;
+    this.game = new Game(decks, seed, { ...opts, ...(opts.testRounds ? { maxRounds: opts.testRounds } : {}), log: true });
+    this.tracker = new Tracker(humanSeat, seed, this.game);
+    this.id = `${Date.now().toString(36)}-${seed.toString(36)}`;
     this.agents = decks.map((_, seat) => (seat === humanSeat ? null : new Bot(seat, seed, opts.bots?.[seat])));
     this.fullControl = !!opts.fullControl;
     this.flow = this.game.run();
@@ -62,8 +72,31 @@ export class Session {
   /** Answer the pending decision. Call `step` or `run` afterwards to let the game continue. */
   answer(answer: Answer) {
     if (!this.pending) return;
+    try {
+      this.tracker.record(this.game, this.pending, answer);
+    } catch {
+      // Recording is a side show: a decision it can't describe must not stop the game.
+    }
     this.pending = null;
     this.take(this.flow.next(answer));
+  }
+
+  /** Everything recorded about the person's decisions this game, ready to save. */
+  record(): GameRecord {
+    const g = this.game;
+    const me = g.players[this.humanSeat];
+    const stopped = this.testRounds !== null && g.winner === null && me.alive;
+    return {
+      id: this.id,
+      at: Date.now(),
+      deck: me.deck.name,
+      commanders: me.deck.commanders.map((c) => c.name),
+      opponents: g.players.filter((p) => p.seat !== this.humanSeat).map((p) => p.deck.name),
+      testRounds: this.testRounds,
+      rounds: g.round,
+      outcome: !this.result ? 'unfinished' : stopped ? 'stopped' : g.winner === this.humanSeat ? 'won' : g.winner === null ? 'draw' : 'lost',
+      records: this.tracker.records,
+    };
   }
 
   /** Let the bots play until the person is needed or the game ends. */
@@ -100,6 +133,7 @@ export class Session {
       return;
     }
     const d = next.value;
+    this.tracker.tick(this.game);
     if (d.seat === this.humanSeat && !this.autoPass(d)) this.pending = d;
     else this.waiting = d;
   }
