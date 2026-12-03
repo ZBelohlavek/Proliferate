@@ -72,7 +72,11 @@ export class Session {
   /** Answer the pending decision. Call `step` or `run` afterwards to let the game continue. */
   answer(answer: Answer) {
     if (!this.pending) return;
-    this.tracker.record(this.game, this.pending, answer);
+    try {
+      this.tracker.record(this.game, this.pending, answer);
+    } catch {
+      // Recording is a side show: a decision it can't describe must not stop the game.
+    }
     this.pending = null;
     this.take(this.flow.next(answer));
   }
