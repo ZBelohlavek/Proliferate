@@ -886,6 +886,8 @@ export class Bot implements Agent {
       if (!a.kick && a.card.kicker && (!a.card.kicker.as || a.card.kicker.as === 'entwine') && !a.card.kicker.multi && !a.card.kicker.offspring && !a.card.kicker.cost.x && (a.card.isInstant || a.card.isSorcery) && g.round < 8) continue;
       // Dread Return's flashback costs three creatures: only for something much better than them.
       if (a.from === 'graveyard' && a.card.casting?.flashbackSac && !this.flashbackSacWorth(g, p, a.card)) continue;
+      // Beam me up returns a creature to hand: only when a cheap creature, or one that does something as it enters, can go back.
+      if (a.from === 'graveyard' && a.card.casting?.flashbackBounce && !g.beamFodder(p).some((q) => !q.token && !q.isCommander && (q.card.cmc <= 2 || q.card.effects.some((e) => e.when === 'resolve')))) continue;
       // Everflowing Chalice: worth nothing without a kick.
       if (!a.kick && a.card.kicker?.charge) continue;
       // Retrace costs a land card from hand: only once there are lands to spare.
@@ -1034,6 +1036,13 @@ export class Bot implements Agent {
       // Bargain and casualty cost a permanent: only a token, a Treasure-like artifact or something small.
       case 'bargain': return p.battlefield.some((q) => (q.card.isArtifact || q.card.isEnchantment || q.token) && !q.isCommander && (q.token || q.card.value < 2) && !q.landInfo) ? 4 : null;
       case 'casualty': return p.battlefield.some((q) => q.card.isCreature && !q.isCommander && g.power(q) >= (k.casualty ?? 1) && (q.token || q.card.value < 3)) ? 6 : null;
+      // Teamwork taps creatures: free when they couldn't attack anyway (summoning sick, after combat, another player's turn).
+      case 'teamwork': {
+        const crew = g.teamworkCrew(p, k.teamwork ?? 1);
+        if (!crew) return null;
+        const idle = g.activeSeat !== p.seat || g.step === 'main2' || g.step === 'end' || crew.every((q) => q.sick);
+        return idle ? 4 : crew.length <= 1 ? 2 : null;
+      }
       // A gift helps an opponent: worth it for a better spell, never for an extra turn or an 8/8.
       case 'gift': return k.gift === 'extraTurn' || k.gift === 'octopus' ? null : 1.5;
       // Replicate: each copy needs its own use, so only one extra copy per opponent.
@@ -1592,6 +1601,11 @@ export class Bot implements Agent {
       switch (e.kind) {
         case 'draw': return p.library.length > 8 || winsOnEmptyDraw(p);
         case 'energy': case 'digPermanent': case 'extraTurn': return true;
+        // Empower Jace, connive, recruit (classifyNewSets.ts): cards and counters, always worth the mana.
+        case 'empower': case 'recruit': return true;
+        case 'connive': return p.library.length > 8;
+        // Blight on ourselves is a drawback: only as part of a bigger ability.
+        case 'blightCreature': return e.who === 'opponents';
         case 'wipe': return this.wipeIsGood(g, p, e, 0);
         // Charge counters: only on something that pays them off in reach (not Fire Nation Turret's fifty).
         case 'charge': return e.target ? p.battlefield.some((q) => q !== perm && q.card.isArtifact && chargeUse(q.card) > 0) : chargeUse(perm.card) > 0;
@@ -1737,6 +1751,7 @@ export class Bot implements Agent {
       case 'removal': case 'steal': case 'tutor': return 3;
       case 'recursion': return Math.max(0, ...g.recursionPool(p, e).filter((r) => r.owner === p).map((r) => Math.min(4, r.card.value / 2)));
       case 'draw': case 'tokens': case 'freeCast': case 'playHidden': return 2;
+      case 'empower': case 'connive': case 'recruit': return 1;
       case 'counters': case 'drain': case 'tokenCopy': return 1;
       case 'mill': return e.n <= 2 && e.who !== 'all' ? -1 : 0;
       case 'gainLife': case 'scry': return -1;

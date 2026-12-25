@@ -30,6 +30,7 @@ import { LOCK_STATIC_KINDS, lockLineHandled, lockTrigger, lockValue, recogniseLo
 import { EMBLEM_COST, EMBLEM_STATIC_KINDS, emblemCost, emblemTrigger, recogniseEmblems, rewriteEmblems } from './classifyEmblems';
 import { recogniseReplace, replaceTrigger, rewriteReplace } from './classifyReplace';
 import { castingBase, castingKeywords, castingLineHandled, recogniseCasting } from './classifyCasting';
+import { entersShrunk, newSetsLineHandled, newSetsTrigger, recogniseNewSets, rewriteNewSets } from './classifyNewSets';
 import { combatLineHandled, combatTrigger, describeProtection, protectionKeywords, recogniseCombat, tribeOf } from './classifyCombat';
 import { countingKeywords, countingLineHandled, countingMana, manaNote, countingTrigger, recogniseCounting, rewriteCounting } from './classifyCounting';
 import { chargeCondition, chargeThenCondition, counterLineHandled, counterTrigger, recogniseCounters, rewriteCounters, stationTier, tierKeywords } from './classifyCounters';
@@ -717,6 +718,7 @@ function recogniseEffects(line: string, card: { isPermanent: boolean; isCreature
   if (/you get an experience counter/.test(line)) out.push({ body: { kind: 'experience' }, note: 'You get an experience counter' });
   // --- Land hate, Fogs, energy, charge counters (see classifyMechanics.ts) ------------
   recogniseMechanics(line, out, fullLine);
+  recogniseNewSets(line, out, fullLine);
   // --- Counters, station and additional combats (see classifyCounters.ts) ---------
   recogniseCounters(line, out, fullLine);
   // --- Lockouts, animation, winning and losing (see classifyLocks.ts) -------------
@@ -847,6 +849,8 @@ interface LineContext {
   charge?: number;
   sorcery?: boolean;
   boast?: boolean;
+  once?: boolean;
+  powerUp?: boolean;
   /** "If ~ has N or more charge counters on it". */
   minCharge?: number;
   /** Activation costs: discard cards, put -1/-1 counters on itself, remove counters (see classifyCounters.ts). */
@@ -877,6 +881,9 @@ function detectTrigger(line: string, isPermanent: boolean): LineContext {
   let m: RegExpMatchArray | null;
   // Rarer wordings (classifyRare.ts).
   l = rewriteExile(rewriteRare(l));
+  // Increment, "whenever you face a dilemma" (classifyNewSets.ts).
+  const fresh = newSetsTrigger(l);
+  if (fresh) return fresh;
   // Lockouts, animation, winning and losing (classifyLocks.ts).
   const locked = lockTrigger(l);
   if (locked) return locked;
@@ -1202,7 +1209,9 @@ export function classifyCard(raw: RawCard): SimCard {
   const isLand = types.includes('land');
   const isCreature = types.includes('creature');
   const isPermanent = !types.includes('instant') && !types.includes('sorcery');
-  const fullText = normaliseText(raw.name, raw.text);
+  // Keywords from the 2026 sets are turned into wordings the reader knows first (classifyNewSets.ts).
+  const spellHalf = raw.layout === 'prepare' && raw.back ? { text: normaliseText(raw.name, raw.back.text), cost: (raw.back.manaCost ?? '').toLowerCase(), sorcery: raw.back.types.some((t) => t.toLowerCase() === 'sorcery') } : null;
+  const fullText = rewriteNewSets(normaliseText(raw.name, raw.text), { isCreature, layout: raw.layout, spell: spellHalf });
   // Kicker, multikicker and offspring: the card is read without the extra cost paid; the kicked version is read at the end.
   const kickLine = fullText.match(KICKER_LINE);
   // Quest, oil, loot and other counters a permanent keeps on itself are read as charge counters.
@@ -1364,6 +1373,9 @@ export function classifyCard(raw: RawCard): SimCard {
     }
     if (/only once each turn|for the first time each turn/.test(line)) ctx.oncePerTurn = true;
     if (ctx.when === 'activated' && /activate only as a sorcery/.test(line)) ctx.sorcery = true;
+    // Power-up and prepared spells: once for as long as the permanent stays (classifyNewSets.ts).
+    if (ctx.when === 'activated' && /activate only (as a sorcery and only )?once (as a power-up|while prepared)/.test(line)) ctx.once = true;
+    if (ctx.when === 'activated' && /activate only once as a power-up/.test(line)) ctx.powerUp = true;
     // "Their first spell each turn", "your second spell during each opponent's turn": the engine counts spells, so check exactly.
     const nth = (ctx.when === 'cast' || ctx.when === 'opponentCast') ? line.match(/^whenever [^,]*\b(first|second|third) spell\b([^,]*),/) : null;
     if (nth) {
@@ -1710,6 +1722,12 @@ export function classifyCard(raw: RawCard): SimCard {
     for (const e of card.effects) if (e.kind === 'equip' && !e.aura) e.cost = parseManaCost(equipCost[1]);
   }
 
+  // "Enters with two -1/-1 counters on it" (classifyNewSets.ts): real counters, so removing them makes it bigger.
+  const shrunk = isCreature ? entersShrunk(text) : 0;
+  if (shrunk) {
+    card.entersShrunk = shrunk;
+    card.notes.push(`Enters with ${shrunk} -1/-1 counter${shrunk > 1 ? 's' : ''}`);
+  }
   if (isCreature && card.cost.x > 0 && /enters with x \+1\/\+1 counters?/.test(text)) {
     card.entersWithX = true;
     card.notes.push('Enters with X +1/+1 counters');
@@ -1827,7 +1845,7 @@ function handledElsewhere(line: string, keywords: string[], isLand: boolean): bo
   // Class levels, Saga boilerplate and alternative costs, read from the whole text.
   if (/^(\{[^}]+\})+: level \d+$|^evoke\b|^dash (\{[^}]+\})+|rather than pay ~'s mana cost/.test(line)) return true;
   // Text that changes nothing in this engine: deck-building rules, creature types, hidden-information permissions.
-  if (graveyardLineHandled(line) || mechanicLineHandled(line) || counterLineHandled(line) || exileLineHandled(line) || countingLineHandled(line) || castingLineHandled(line) || lockLineHandled(line)) return true;
+  if (graveyardLineHandled(line) || mechanicLineHandled(line) || counterLineHandled(line) || exileLineHandled(line) || countingLineHandled(line) || castingLineHandled(line) || lockLineHandled(line) || newSetsLineHandled(line)) return true;
   if (/^~ is also an? [a-z, ]+\.?$|^as ~ enters, choose a number|^you can't cast permanent spells|^a deck can have|^changeling|^choose a background|^as ~ enters, choose a creature type|^as ~ enters, choose [a-z]+ or [a-z]+\.$|^as ~ enters, choose artifact, creature, enchantment, instant, or sorcery|^~ is the chosen type in addition to its other types|^(commander )?ninjutsu (\{[^}]+\})+$|^cumulative upkeep (\{[^}]+\})+$|^vanishing \d+$|^~ can't be blocked by creatures with power \d+ or (less|greater)\.?$|^if you would lose unspent mana, that mana becomes \w+ instead|^you may look at the top card of your library any time|^exile ~\.?$|^devoid|^partner|^~ is all colors/.test(line)) return true;
   return false;
 }
@@ -1893,7 +1911,7 @@ function pushEffect(card: SimCard, f: Found, ctx: LineContext) {
     if (!ctx.activationCost) return;
     effect.activation = {
       cost: ctx.activationCost, tap: !!ctx.tap, sacrifice: !!ctx.sacrifice, ...(ctx.sacCreature ? { sacCreature: true } : {}), ...(ctx.sacOther ? { sacOther: ctx.sacOther } : {}), ...(ctx.tapCreatures ? { tapCreatures: ctx.tapCreatures } : {}), ...(ctx.boast ? { boast: true } : {}),
-      ...(ctx.energy ? { energy: ctx.energy } : {}), ...(ctx.charge ? { charge: ctx.charge } : {}), ...(ctx.sorcery ? { sorcery: true } : {}),
+      ...(ctx.energy ? { energy: ctx.energy } : {}), ...(ctx.charge ? { charge: ctx.charge } : {}), ...(ctx.sorcery ? { sorcery: true } : {}), ...(ctx.once ? { once: true } : {}), ...(ctx.powerUp ? { powerUp: true } : {}),
       ...(ctx.discard ? { discard: ctx.discard } : {}), ...(ctx.shrinkSelf ? { shrinkSelf: ctx.shrinkSelf } : {}), ...(ctx.removeCounters ? { removeCounters: ctx.removeCounters } : {}),
     };
   }
@@ -2039,6 +2057,10 @@ export function cardValue(card: SimCard): number {
       case 'extraTurn': v += 6; break;
       case 'approach': v += 10; break;
       case 'scry': v += 0.3 * e.n * mult; break;
+      // 2026 mechanics (classifyNewSets.ts): a Jace token draws a card for every three loyalty.
+      case 'empower': v += Math.max(1, (e.n === -1 ? 3 : e.n) * 0.6) * mult; break;
+      case 'connive': case 'recruit': v += 1.5 * mult; break;
+      case 'blightCreature': v += (e.who === 'opponents' ? 1.5 : -0.5) * mult; break;
       case 'mill': v += (e.who === 'you' ? 0.3 : 1) * mult; break;
       case 'discard': v += e.n * mult; break;
       case 'noMaxHand': v += 0.5; break;

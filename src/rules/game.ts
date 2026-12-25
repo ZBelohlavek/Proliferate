@@ -14,6 +14,7 @@
 
 import { bloodCard, foodCard, incubatorCard, isFood, isIncubator } from '../engine/artifactTokens';
 import { Rng } from '../engine/rng';
+import { classifyCard } from '../engine/classify';
 import type {
   CastFilter, Color, Cond, CopyFilter, CurseAbility, CurseAct, Effect, Elimination, FlashFilter, GameResult, LandInfo, LossReason, Mana, ManaCost, RecursionWhat, SimCard, SimDeck, Trigger,
 } from '../engine/types';
@@ -1198,6 +1199,7 @@ export class Game {
     // The Darkness Crystal: only with a creature card exiled with it.
     if (e.kind === 'reanimateExiled' && !(this.exiledWith.get(perm.id) ?? []).some((r) => this.players[r.owner].exile.includes(r.card))) return false;
     const act = e.activation;
+    if (act.once && perm.usedOnce?.includes(e)) return false;
     if (act.tap && (perm.tapped || (perm.sick && perm.card.isCreature && !this.hasKw(perm, 'haste')))) return false;
     if (act.cost.life >= p.life && act.cost.life > 0) return false;
     if (act.sorcery && !sorcery) return false;
@@ -1576,7 +1578,31 @@ export class Game {
     if (k?.as === 'bargain') return this.bargainFodder(p).length > 0;
     if (k?.as === 'casualty') return this.casualtyFodder(p, k.casualty ?? 1).length > 0;
     if (k?.as === 'gift') return this.opponents(p).length > 0;
+    if (k?.as === 'teamwork') return this.teamworkCrew(p, k.teamwork ?? 1) !== null;
     return true;
+  }
+
+  /**
+   * Teamwork N: the untapped creatures to tap, total power N or more, or null when there aren't enough. Creatures that
+   * can't attack this turn anyway go first, then the smallest.
+   */
+  teamworkCrew(p: PlayerState, need: number): Perm[] | null {
+    const idle = (q: Perm) => (q.sick && !this.hasKw(q, 'haste')) || this.activeSeat !== p.seat || this.hasKw(q, 'defender');
+    const pool = p.battlefield.filter((q) => q.card.isCreature && !q.tapped && this.power(q) > 0)
+      .sort((a, b) => Number(idle(b)) - Number(idle(a)) || this.power(a) - this.power(b));
+    const crew: Perm[] = [];
+    let total = 0;
+    for (const q of pool) {
+      if (total >= need) break;
+      crew.push(q);
+      total += this.power(q);
+    }
+    return total >= need ? crew : null;
+  }
+
+  /** Beam me up: the creatures `p` could return to hand to pay for it. */
+  beamFodder(p: PlayerState): Perm[] {
+    return p.battlefield.filter((q) => q.card.isCreature);
   }
 
   private bargainFodder(p: PlayerState): Perm[] {
@@ -1658,6 +1684,21 @@ export class Game {
       if (!opps.length) return null;
       const pick = opps.length === 1 ? [0] : yield* this.choose(p, 'gift', `Promise the gift of ${card.name} to which opponent?`, opps.map((o) => ({ label: o.name })), 1, 1);
       out.gift = opps[pick[0] ?? 0].seat;
+    }
+    if (kicks && k?.as === 'teamwork') {
+      const crew = this.teamworkCrew(p, k.teamwork ?? 1);
+      if (!crew) return null;
+      for (const q of crew) q.tapped = true;
+      this.say(`${p.name} taps ${crew.map((q) => q.card.name).join(', ')} for teamwork.`);
+    }
+    if (from === 'graveyard' && card.casting?.flashbackBounce) {
+      // The creature that loses least by going back to hand: a token is lost for good, so those go last.
+      const options = this.beamFodder(p).sort((a, b) => Number(a.token) - Number(b.token) || Number(a.isCommander) - Number(b.isCommander) || a.card.cmc - b.card.cmc);
+      if (!options.length) return null;
+      const pick = options.length === 1 ? [0] : yield* this.choose(p, 'payCost', `Return a creature you control to its owner's hand to beam up ${card.name}.`, options.map((q) => ({ label: q.card.name, card: q.card, permId: q.id })), 1, 1);
+      const back = options[pick[0] ?? 0];
+      this.say(`${p.name} returns ${back.card.name} to hand to beam up ${card.name}.`);
+      this.removePerm(back, 'hand');
     }
     if (from === 'graveyard' && card.casting?.flashbackSac) {
       if (!(yield* sacrifice(p.battlefield.filter((q) => q.card.isCreature), card.casting.flashbackSac, 'flash back'))) return null;
@@ -2320,6 +2361,7 @@ export class Game {
     if (card.isLand || !p.graveyard.includes(card) || this.graveyardLocked(true)) return false;
     // Dread Return: flashback by sacrificing three creatures.
     if (card.casting?.flashbackSac) return p.battlefield.filter((q) => q.card.isCreature).length >= card.casting.flashbackSac;
+    if (card.casting?.flashbackBounce) return this.beamFodder(p).length > 0;
     if (card.flashback) return true;
     const use = card.graveyard;
     if (use?.how === 'cast') {
@@ -2885,6 +2927,11 @@ export class Game {
    * one mana (rule 601.2f), and only generic mana is taken off.
    */
   abilityDiscount(p: PlayerState, perm: Perm, e: Effect): number {
+    if (e.activation?.powerUp) return this.powerUpDiscount(p, perm, e) + this.otherAbilityDiscount(p, perm, e);
+    return this.otherAbilityDiscount(p, perm, e);
+  }
+
+  private otherAbilityDiscount(p: PlayerState, perm: Perm, e: Effect): number {
     if (!this.kindsInGame.has('abilityDiscount') || !e.activation || e.kind === 'mana') return 0;
     let n = 0;
     for (const q of this.players) {
@@ -2896,6 +2943,15 @@ export class Game {
     }
     const cost = e.activation.cost;
     return Math.max(0, Math.min(n, cost.generic, cost.generic + cost.pips.length - 1));
+  }
+
+  /**
+   * Power-up: the cost is reduced by the permanent's own mana cost if it entered this turn. Only generic mana is
+   * taken off here, so a colored part of the reduction is lost.
+   */
+  private powerUpDiscount(p: PlayerState, perm: Perm, e: Effect): number {
+    if (!e.activation?.powerUp || !perm.sick || this.activeSeat !== p.seat || perm.token) return 0;
+    return Math.min(perm.card.cmc, e.activation.cost.generic);
   }
 
   /** Commander tax: {2} more for each earlier cast from the command zone (rule 903.8). */
@@ -3853,7 +3909,7 @@ export class Game {
     this.stack.push(item);
     this.castHooks(p, item);
     const aimed = [attachTo, ...targets].filter((t): t is Target => t !== null);
-    const kickText = !kicks ? '' : card.kicker!.offspring ? ' paying offspring' : card.kicker!.multi ? ` kicked ${kicks} time${kicks > 1 ? 's' : ''}` : ' kicked';
+    const kickText = !kicks ? '' : card.kicker!.offspring ? ' paying offspring' : card.kicker!.multi ? ` kicked ${kicks} time${kicks > 1 ? 's' : ''}` : card.kicker!.as === 'teamwork' ? ' using teamwork' : ' kicked';
     this.say(`${p.name} casts ${copy ? 'a copy of ' : ''}${door ? priced.name : card.name}${kickText}${priced.cost.x ? ` (X=${x})` : ''}${mutate ? ` for its mutate cost onto ${this.findPerm(mutateOnto ?? null)?.card.name ?? 'a creature'}` : ''}${via ? `${via.label}${via.mode === 'free' ? ' without paying its mana cost' : via.mode === 'life' ? ` for ${card.cmc} life` : ''}` : fromCommand ? ' from the command zone' : graveyardWay === 'permission' ? ' from their graveyard' : graveyardWay ? ` with ${graveyardWay}` : from === 'graveyard' ? ' from the graveyard' : from === 'overload' ? ' with overload' : item.alt ? ` with ${item.alt}` : from === 'alt' ? (card.altCost?.prowl ? ' with prowl' : card.altCost?.emerge ? ' with emerge' : ' without paying its mana cost') : CAST_FROM_TEXT[from] ?? ''}${modes ? ` (${spreeLabel(card, modes)})` : ''}${aimed.length ? ` targeting ${aimed.map((t) => this.describeTarget(t)).join(', ')}` : ''}.`);
     // Replicate and casualty: copies of the spell, which may choose new targets (rules 702.56, 702.153).
     const copies = kicks && card.kicker?.as === 'replicate' ? kicks : extras.casualty ? 1 : 0;
@@ -4060,6 +4116,7 @@ export class Game {
     }
     perm.activations++;
     if (act.boast) perm.usedThisTurn.push(e);
+    if (act.once) (perm.usedOnce ??= []).push(e);
     this.say(`${p.name} activates ${perm.card.name}${fodder ? `, sacrificing ${fodder.card.name}` : ''}${target ? ` targeting ${this.describeTarget(target)}` : ''}.`);
     if (fodder) {
       this.removePerm(fodder, 'graveyard');
@@ -4949,6 +5006,8 @@ export class Game {
     // Solemnity: nothing it would enter with (planeswalkers aside).
     const doubled = this.countersBlocked(perm) ? 0 : 2 ** this.doublers(p, 'counters');
     if (card.entersWithX) perm.counters = x * doubled;
+    // -1/-1 counters it enters with (Lorwyn Eclipsed): kept as negative +1/+1 counters, like every -1/-1 counter here.
+    if (card.entersShrunk && !this.countersBlocked(perm)) perm.counters -= card.entersShrunk * 2 ** this.doublers(p, 'counters');
     if (card.charge !== undefined) perm.charge = (card.charge === -1 ? x : card.charge) * doubled;
     // Everflowing Chalice: a charge counter for each time it was kicked.
     if (kicks && card.kicker?.charge) perm.charge = kicks * doubled;
@@ -7542,6 +7601,62 @@ export class Game {
       case 'energy':
         this.gainEnergy(p, e.n === -1 ? x : e.n);
         break;
+      case 'empower': {
+        // Empower Jace N: N loyalty counters on a Jace token you control; without one, a Jace token is made first.
+        const amount = (e.n === -1 ? Math.max(x, 1) : e.n) * 2 ** this.doublers(p, 'counters');
+        let jace = p.battlefield.find((q) => q.token && q.card.isPlaneswalker && q.card.name === 'Jace');
+        if (!jace) {
+          jace = this.makePerm(p, jaceToken(), true);
+          jace.loyalty = 0;
+          jace.sick = false;
+          p.battlefield.push(jace);
+          this.say(`${p.name} makes a Jace planeswalker token.`);
+        }
+        jace.loyalty = (jace.loyalty ?? 0) + amount;
+        this.say(`${p.name} empowers Jace ${amount} (${jace.loyalty} loyalty).`);
+        break;
+      }
+      case 'blightCreature': {
+        const amount = e.n === -1 ? Math.max(x, 1) : e.n;
+        for (const who of e.who === 'you' ? [p] : this.opponents(p)) {
+          // The player chooses: the creature that survives it and is worth least, else the least valuable one.
+          const options = who.battlefield.filter((q) => q.card.isCreature)
+            .sort((a, b) => Number(this.toughness(a) <= amount) - Number(this.toughness(b) <= amount) || Number(a.isCommander) - Number(b.isCommander) || (a.token ? 0 : a.card.value) - (b.token ? 0 : b.card.value));
+          if (!options.length) continue;
+          const pick = options.length === 1 ? [0] : yield* this.choose(who, 'pickAway', `Blight ${amount}: put ${amount} -1/-1 counter${amount > 1 ? 's' : ''} on which creature of yours?`, options.map((q) => ({ label: q.card.name, card: q.card, permId: q.id })), 1, 1);
+          const on = options[pick[0] ?? 0];
+          this.say(`${who.name} blights ${amount}: ${on.card.name} gets ${amount} -1/-1 counter${amount > 1 ? 's' : ''}.`);
+          this.minusCounters(on, amount, who);
+        }
+        break;
+      }
+      case 'connive':
+      case 'recruit': {
+        // Both loot first; what was discarded decides the rest.
+        const who = e.kind === 'connive' ? (e.self ? src : p.battlefield.filter((q) => q.card.isCreature).sort((a, b) => this.power(b) - this.power(a))[0]) : null;
+        if (e.kind === 'connive' && (!who || !p.battlefield.includes(who))) break;
+        this.draw(p, 1);
+        let nonland = false;
+        if (p.hand.length) {
+          const pick = yield* this.choose(p, 'discard', 'Discard a card.', p.hand.map((c) => ({ label: c.name, card: c })), 1, 1);
+          const c = p.hand[pick[0] ?? 0];
+          p.hand.splice(p.hand.indexOf(c), 1);
+          nonland = !c.isLand;
+          this.say(`${p.name} draws a card and discards ${c.name}${who ? ` (${who.card.name} connives)` : ' (recruit)'}.`);
+          this.discarded(p, c);
+        }
+        if (!nonland) break;
+        if (who) {
+          if (p.battlefield.includes(who) && !this.countersBlocked(who)) who.counters += 2 ** this.doublers(p, 'counters') + this.extraCounters(who);
+        } else {
+          const token = this.makePerm(p, tokenCard(1, 1, [], ['human', 'soldier']), true);
+          p.battlefield.push(token);
+          this.creatureEntered(p, token);
+          this.say(`${p.name} makes a 1/1 Human Soldier token.`);
+          yield* this.tokensMade(p, 1, 'creature');
+        }
+        break;
+      }
       case 'charge': {
         const amount = n(e.n) * 2 ** this.doublers(p, 'counters');
         if (amount <= 0) break;
@@ -11455,6 +11570,15 @@ function specialToken(e: Extract<Effect, { kind: 'tokens' }>): SimCard {
     tokenCache.set(key, card);
   }
   return card;
+}
+
+let jace: SimCard | undefined;
+/** The Jace token "empower Jace" makes: a blue Jace planeswalker with "-1: Surveil 1" and "-3: Draw a card". */
+function jaceToken(): SimCard {
+  return (jace ??= classifyCard({
+    name: 'Jace', manaCost: '', cmc: 0, types: ['Planeswalker'], superTypes: [], subTypes: ['Jace'], text: '−1: Surveil 1.\n−3: Draw a card.',
+    power: null, toughness: null, keywords: [], colorIdentity: ['U'], loyalty: 0,
+  }));
 }
 
 function tokenCard(power: number, toughness: number, keywords: string[], subtypes: string[] = []): SimCard {
