@@ -31,7 +31,7 @@ const KEYWORD_LINE = new RegExp([
   '^whenever an opponent casts a spell, if ~ is suspended, remove a time counter from it\\.?$',
   `^foretell ${COST}$`, `^suspend \\d+—${COST}$`, `^plot ${COST}$`, `^transmute ${COST}$`, '^hideaway \\d+$', `^impending \\d+—${COST}$`,
   `^warp ${COST}$`, `^prowl ${COST}$`, `^blitz ${COST}$`, `^emerge (?:from artifact )?${COST}$`, `^madness ${COST}$`, `^miracle ${COST}$`,
-  '^cipher$', '^spree$', '^tiered$', `^entwine ${COST}$`, `^buyback ${COST}$`, `^cleave ${COST}$`, `^replicate ${COST}$`, '^casualty \\d+$', '^bargain$',
+  '^cipher$', '^spree$', '^tiered$', `^entwine ${COST}$`, `^buyback ${COST}$`, `^cleave ${COST}$`, `^replicate ${COST}$`, '^casualty \\d+$', '^bargain$', '^teamwork \\d+$', `^beam me up ${COST}$`,
   '^gift an? [a-z ]+$', '^compleated$', '^companion — .*$', `^channel — ${COST}, discard ~: .*$`, '^when you cycle ~(?: or discard it)?, .*$',
   '^if ~ is in your opening hand, you may begin the game with it on the battlefield\\.?$',
   "^cast ~ only (?:during combat on an opponent's turn|during the declare blockers step on an opponent's turn|before combat or during combat before blockers are declared)\\.?$",
@@ -47,6 +47,7 @@ const CONDITIONS = {
   gift: 'the gift was promised',
   prowl: "(?:this spell's|~'s) prowl cost was paid",
   exile: '(?:this spell|~|it) was cast from exile',
+  teamwork: '(?:this spell|~|it) was cast using teamwork',
 } as const;
 type Condition = keyof typeof CONDITIONS;
 
@@ -207,6 +208,12 @@ export function castingKeywords(raw: RawCard, text: string, card: SimCard, class
     c.miracle = parseCost(m[1]);
     card.notes.push(`Miracle ${upper(m[1])}: cast it for that when it is the first card you draw in a turn`);
   }
+  // Beam me up (Star Trek): flashback that also returns a creature you control to its owner's hand.
+  if ((m = text.match(new RegExp(`^beam me up ${COST}$`, 'm'))) && !card.flashback) {
+    card.flashback = parseCost(m[1]);
+    c.flashbackBounce = true;
+    card.notes.push(`Beam me up ${upper(m[1])}: cast again from your graveyard by also returning a creature you control to hand`);
+  }
   if (/^cipher$/m.test(text)) {
     c.cipher = true;
     card.notes.push('Cipher: encoded on a creature, cast again each time it hits a player');
@@ -295,6 +302,13 @@ export function castingKeywords(raw: RawCard, text: string, card: SimCard, class
     } else if ((m = text.match(new RegExp(`^replicate ${COST}$`, 'm')))) {
       card.kicker = { cost: parseCost(m[1]), as: 'replicate', multi: true, effects: card.effects };
       card.notes.push(`Replicate ${upper(m[1])}: a copy for each time it is paid`);
+    } else if ((m = text.match(/^teamwork (\d+)$/m))) {
+      // Teamwork N (Marvel Super Heroes): tap creatures with total power N or more as you cast it for the stronger version.
+      // "Choose one. If this spell was cast using teamwork, choose both instead.": both bullets, read as plain lines.
+      const both = /choose one\. if (?:this spell|~|it) was cast using teamwork, choose both instead\./.test(base);
+      const on = both ? base.split('\n').filter((l) => !/^choose one\./.test(l.trim())).map((l) => l.replace(/^\s*•\s*/, '')).join('\n') : conditioned(base, 'teamwork', true);
+      card.kicker = { cost: { ...ZERO, pips: [] }, as: 'teamwork', teamwork: parseInt(m[1], 10), effects: has('teamwork') ? variant(on).effects : card.effects };
+      card.notes.push(`Teamwork ${m[1]}: tap creatures with total power ${m[1]}+ as you cast it for the stronger version`);
     } else if ((m = text.match(/^casualty (\d+)$/m))) {
       card.kicker = { cost: { ...ZERO, pips: [] }, as: 'casualty', casualty: parseInt(m[1], 10), effects: card.effects };
       card.notes.push(`Casualty ${m[1]}: sacrifice a creature with power ${m[1]}+ to copy it`);
