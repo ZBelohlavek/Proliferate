@@ -155,6 +155,7 @@ function hitDamage(g: Game, a: Perm): number {
 }
 
 function kills(g: Game, attacker: Perm, defender: Perm): boolean {
+  if (g.hasKw(defender, 'indestructible')) return false;
   return g.hasKw(attacker, 'deathtouch') ? g.power(attacker) > 0 : hitDamage(g, attacker) >= g.toughness(defender) - defender.damage;
 }
 
@@ -781,6 +782,9 @@ export class Bot implements Agent {
       const hurtsThem = boardThreat(g, caster, wipe.target === 'creatures');
       return hurtsMe > 6 && (wipe.oneSided || hurtsMe > hurtsThem);
     }
+    // A spell that would knock us out, an extra turn, or a card that wins the game by itself.
+    const hit = this.damageTo(g, caster, top.effects, top.x, p, top.card);
+    if ((hit.life > 0 && hit.life >= p.life) || hit.milledOut || top.effects.some((e) => e.kind === 'extraTurn' || e.kind === 'winIf')) return true;
     // Removal aimed at our best permanents is worth stopping.
     for (let i = 0; i < top.effects.length; i++) {
       const t = top.targets[i];
@@ -861,6 +865,7 @@ export class Bot implements Agent {
     const reserve = instantWindow ? 0 : this.reservedMana(g, p);
     let best: { action: CastAction; x: number } | undefined;
     let bestScore = -Infinity;
+    const fits: { action: CastAction; x: number; score: number; cost: number }[] = [];
     for (const a of casts) {
       const normal = casts.some((b) => b.card === a.card && b.from === 'hand' && !b.kick);
       if (a.from === 'alt') {
@@ -916,16 +921,32 @@ export class Bot implements Agent {
       else if (window) score += 4;
       if (a.free) score += 10 + card.cmc;
       // Keep mana up for counterspells and protection unless this play matters.
-      if (reserve > 0 && score < 90 && window !== 'turn' && available - g.effectiveCost(p, card, fromCommand, x) < reserve) continue;
+      // Mana rocks and ramp pay for themselves; they aren't held back for an answer.
+      const pays = card.effects.some((e) => (e.kind === 'mana' && e.when !== 'resolve') || e.kind === 'ramp' || e.kind === 'treasure');
+      if (reserve > 0 && score < 90 && !pays && window !== 'turn' && available - g.effectiveCost(p, card, fromCommand, x) < reserve) continue;
       score += card.cmc * 0.1;
       // Mutating builds one bigger threat and sets off every "whenever this creature mutates" in it.
       if (a.mutate) score += 3 + card.effects.filter((e) => e.when === 'mutates').length * 6;
       // Face down only when the card itself is out of reach: it is a plain 2/2 until turned up.
       if (a.faceDown) score -= 10;
+      if (!instantWindow && !a.free && card.cost.x === 0) fits.push({ action: a, x, score, cost: g.effectiveCost(p, card, fromCommand, x) });
       if (score > bestScore) {
         best = { action: a, x };
         bestScore = score;
       }
+    }
+    // Two spells that use the mana beat one that strands some of it, when both matter about as much as the best one.
+    const top = best && fits.find((f) => f.action === best!.action);
+    if (top && fits.length > 2 && !fits.some((f) => f.action.card !== top.action.card && f.cost <= available - top.cost)) {
+      let pair: typeof fits[number] | undefined;
+      let pairMana = top.cost;
+      for (const a of fits) for (const b of fits) {
+        if (a.action.card === b.action.card || a.score < b.score || a.cost + b.cost > available || a.cost + b.cost <= pairMana) continue;
+        if (b.score < top.score - 12 || top.score >= 85) continue;
+        pair = a;
+        pairMana = a.cost + b.cost;
+      }
+      if (pair) return { action: pair.action, x: pair.x };
     }
     return best;
   }
@@ -2607,6 +2628,125 @@ export class Bot implements Agent {
     return g.attackCandidates(p).filter((c) => g.power(c) > 0);
   }
 
+  /**
+   * Damage that reaches a player for certain if `atk` all attack them and `blockers` defend as well as they can:
+   * each blocker stops the hardest hitter it can block (two of them for menace), and trample pushes the rest through.
+   */
+  private sureDamage(g: Game, atk: Perm[], blockers: Perm[]): number {
+    const left = [...atk].sort((a, b) => hitDamage(g, b) - hitDamage(g, a));
+    // Boards of hundreds of tokens: count heads instead of checking who can block what.
+    if (left.length * blockers.length > 3000) return left.slice(blockers.length).reduce((n, a) => n + hitDamage(g, a), 0);
+    const free = [...blockers];
+    const reach = (b: Perm) => (g.hasKw(b, 'flying') || g.hasKw(b, 'reach') ? 1 : 0);
+    let total = 0;
+    for (const a of left) {
+      if (!free.length) {
+        total += hitDamage(g, a);
+        continue;
+      }
+      const need = g.hasKw(a, 'menace') ? 2 : 1;
+      // Ground blockers go to ground attackers first, the toughest in front.
+      const able = free.filter((b) => g.canBlock(b, a)).sort((x, y) => reach(x) - reach(y) || g.toughness(y) - g.toughness(x)).slice(0, need);
+      if (able.length < need) {
+        total += hitDamage(g, a);
+        continue;
+      }
+      for (const b of able) free.splice(free.indexOf(b), 1);
+      if (g.hasKw(a, 'trample')) total += Math.max(0, hitDamage(g, a) - able.reduce((n, b) => n + g.toughness(b), 0));
+    }
+    return total;
+  }
+
+  /** Would `atk` attacking `o` finish them whatever they block with? By damage, or by 21 from a commander nothing can block. */
+  private killsPlayer(g: Game, atk: Perm[], o: PlayerState, blockers: Perm[]): boolean {
+    if (!atk.length) return false;
+    if (this.sureDamage(g, atk, blockers) >= o.life) return true;
+    return atk.some((a) => a.isCommander && (o.commanderDamage.get(`${a.seat}:${commanderName(a)}`) ?? 0) + hitDamage(g, a) >= 21 && !blockers.some((b) => g.canBlock(b, a)));
+  }
+
+  /**
+   * Attacks that knock a player out for certain: enough creatures at each opponent who can't block their way out of it,
+   * the most dangerous opponent first, and no more than it takes when someone else could be attacked with the rest.
+   */
+  private lethalAttacks(g: Game, p: PlayerState, candidates: Perm[], opps: PlayerState[]): AttackDeclaration[] {
+    const out: AttackDeclaration[] = [];
+    let pool = [...candidates];
+    let budget = g.availableMana(p);
+    const order = [...opps].sort((a, b) => standing(g, b) - standing(g, a));
+    for (const o of order) {
+      // Platinum Angel, Teferi's Protection: damage won't finish them.
+      if (o.shielded || o.battlefield.some((q) => q.card.effects.some((e) => e.kind === 'cantLose' && e.when === 'static'))) continue;
+      const blockers = o.battlefield.filter((b) => b.card.isCreature && !b.tapped);
+      const tax = g.attackTax(o);
+      const cap = Math.min(g.attackLimit(o.seat), tax ? Math.floor(budget / tax) : Infinity);
+      let squad = pool.filter((a) => g.canAttack(a, o.seat)).sort((a, b) => hitDamage(g, b) - hitDamage(g, a));
+      if (squad.length > cap) squad = squad.slice(0, cap);
+      if (!this.killsPlayer(g, squad, o, blockers)) continue;
+      // Leave out the smallest attackers while a few points to spare remain, if there is someone else to send them at.
+      if (order.length > 1 && squad.length <= 24) {
+        for (const a of [...squad].reverse()) {
+          const fewer = squad.filter((q) => q !== a);
+          if (fewer.length && this.sureDamage(g, fewer, blockers) >= o.life + 3) squad = fewer;
+        }
+      }
+      for (const a of squad) out.push({ attacker: a.id, defender: o.seat });
+      pool = pool.filter((a) => !squad.includes(a));
+      budget -= tax * squad.length;
+    }
+    return out;
+  }
+
+  /**
+   * Attackers to keep home so that the attacks coming back round the table don't kill us: any one opponent's whole
+   * board, or all of them one after another when we are the player furthest ahead (the one a table gangs up on).
+   * Nobody is kept back from attacks we couldn't survive anyway: then the race is all there is.
+   * `dying`: players this attack knocks out, who won't be attacking back.
+   */
+  private keepHome(g: Game, p: PlayerState, candidates: Perm[], dying = new Set<number>()): Perm[] {
+    const opps = g.opponents(p).filter((o) => !dying.has(o.seat));
+    if (!opps.length) return [];
+    const ahead = opps.length > 1 && opps.every((o) => standing(g, o) < standing(g, p));
+    const foes = opps.map((o) => o.battlefield.filter((q) => q.card.isCreature && g.power(q) > 0 && !q.stun && !g.hasKw(q, 'defender') && g.canAttack(q, p.seat))).filter((f) => f.length);
+    const power = foes.map((f) => f.reduce((n, a) => n + hitDamage(g, a), 0));
+    if (!foes.length || (ahead ? power.reduce((a, b) => a + b, 0) : Math.max(...power)) < p.life * 0.7) return [];
+    const home = p.battlefield.filter((q) => q.card.isCreature && !q.tapped && (!candidates.includes(q) || g.hasKw(q, 'vigilance')));
+    const stay = candidates.filter((c) => !home.includes(c));
+    const hits = (blockers: Perm[]) => foes.map((f) => this.sureDamage(g, f, blockers));
+    const all = hits([...home, ...stay]);
+    let worst: (blockers: Perm[]) => number;
+    if (ahead && all.reduce((a, b) => a + b, 0) < p.life * 0.7) worst = (blockers) => hits(blockers).reduce((a, b) => a + b, 0);
+    else {
+      // Only the attacks that every blocker we have would stop are worth staying home for.
+      const stoppable = foes.filter((_, i) => all[i] < p.life * 0.7);
+      if (!stoppable.length) return [];
+      worst = (blockers) => Math.max(...stoppable.map((f) => this.sureDamage(g, f, blockers)));
+    }
+    const kept: Perm[] = [];
+    let now = worst(home);
+    // Not down to the last point: a pump, a haste creature or a burn spell is all it takes then.
+    const safe = p.life * 0.7;
+    while (now >= safe && stay.length && kept.length < 20) {
+      // The blocker that takes the most off the worst attack; the toughest when none helps alone.
+      const tries = [...stay].sort((a, b) => g.toughness(b) - g.toughness(a)).slice(0, 5);
+      const flyer = stay.find((c) => g.hasKw(c, 'flying') || g.hasKw(c, 'reach'));
+      if (flyer && !tries.includes(flyer)) tries.push(flyer);
+      let best = tries[0];
+      let bestLeft = Infinity;
+      for (const c of tries) {
+        const left = worst([...home, c]);
+        if (left < bestLeft) {
+          best = c;
+          bestLeft = left;
+        }
+      }
+      home.push(best);
+      kept.push(best);
+      stay.splice(stay.indexOf(best), 1);
+      now = bestLeft;
+    }
+    return kept;
+  }
+
   private attackScore(g: Game, o: PlayerState, blockers: Perm[], unblockable: number, total: number): number {
     let score = 0;
     if (unblockable >= o.life) score += 100;
@@ -2639,6 +2779,26 @@ export class Bot implements Agent {
     const opps = defenderSeats.map((s) => g.players[s]).filter((o) => o.alive && !g.playerProtectedFrom(o, p.seat));
     if (!candidates.length || !opps.length) return [];
 
+    // A sure kill comes first: those attackers go, and the rest attack whoever is left. Not with the blockers we need
+    // to live through the turns of the players still standing, unless the kill ends the game.
+    let kills = this.lethalAttacks(g, p, candidates, opps);
+    if (kills.length) {
+      let dying = new Set(kills.map((k) => k.defender));
+      const kept = this.keepHome(g, p, candidates, dying);
+      if (kept.some((c) => kills.some((k) => k.attacker === c.id))) {
+        kills = this.lethalAttacks(g, p, candidates.filter((c) => !kept.includes(c)), opps);
+        dying = new Set(kills.map((k) => k.defender));
+      }
+      if (kills.length) {
+        const restIds = candidates.filter((c) => !kills.some((k) => k.attacker === c.id)).map((c) => c.id);
+        const restSeats = defenderSeats.filter((s) => !dying.has(s));
+        if (!restIds.length) return kills;
+        // Nobody else to attack: the spare creatures pile on.
+        if (!restSeats.some((s) => g.players[s].alive)) return [...kills, ...restIds.filter((id) => g.canAttack(g.findPerm(id)!, kills[0].defender) && !g.attackTax(g.players[kills[0].defender])).map((id) => ({ attacker: id, defender: kills[0].defender }))];
+        return [...kills, ...this.attack(g, p, restIds, restSeats, [], planeswalkers)];
+      }
+    }
+
     // Main target: who is most worth hitting, and can be hit.
     let main = opps[0];
     let mainScore = -Infinity;
@@ -2665,16 +2825,8 @@ export class Bot implements Agent {
     if (often < 1 && mainScore < 100 && !this.rng.chance(often)) return [];
 
     // Keep blockers home if the table could kill us on the crack-back.
-    let crackBack = 0;
-    for (const o of opps) {
-      let power = 0;
-      for (const perm of o.battlefield) if (perm.card.isCreature) power += hitDamage(g, perm);
-      crackBack = Math.max(crackBack, power);
-    }
-    if (crackBack >= p.life) {
-      const keep = candidates.filter((c) => !g.hasKw(c, 'vigilance')).sort((a, b) => g.toughness(b) - g.toughness(a)).slice(0, 2);
-      candidates = candidates.filter((c) => !keep.includes(c));
-    }
+    const kept = this.keepHome(g, p, candidates);
+    if (kept.length) candidates = candidates.filter((c) => !kept.includes(c));
 
     // Each creature attacks the main target if that is sensible, otherwise any
     // other opponent it can hit safely.
@@ -2808,6 +2960,31 @@ export class Bot implements Agent {
         take(b);
       }
     }
+    // 2b. Two blockers on one big attacker: together they kill it, and whatever it kills back is worth less than it is.
+    for (const a of sorted) {
+      if (blocks.has(a) || available.length < 2 || threat(g, a) < 4 || g.hasKw(a, 'indestructible') || g.hasKw(a, 'first strike') || g.hasKw(a, 'double strike')) continue;
+      const able = available.filter((b) => canBlock(b, a) && g.power(b) > 0).sort((x, y) => g.power(y) - g.power(x)).slice(0, 8);
+      const need = g.toughness(a) - a.damage;
+      const reach = g.power(a);
+      const touch = g.hasKw(a, 'deathtouch');
+      let pair: Perm[] | null = null;
+      let pairLoss = threat(g, a);
+      for (let i = 0; i < able.length; i++) for (let j = i + 1; j < able.length; j++) {
+        const [x, y] = [able[i], able[j]];
+        if (g.power(x) + g.power(y) < need && !g.hasKw(x, 'deathtouch') && !g.hasKw(y, 'deathtouch')) continue;
+        const dies = (b: Perm) => !g.hasKw(b, 'indestructible') && (touch ? reach > 0 : reach >= g.toughness(b) - b.damage);
+        const both = touch ? reach >= 2 : reach >= g.toughness(x) - x.damage + g.toughness(y) - y.damage;
+        const loss = both ? (dies(x) ? threat(g, x) : 0) + (dies(y) ? threat(g, y) : 0) : Math.max(dies(x) ? threat(g, x) : 0, dies(y) ? threat(g, y) : 0);
+        if (loss < pairLoss) {
+          pair = [x, y];
+          pairLoss = loss;
+        }
+      }
+      if (pair) {
+        blocks.set(a, pair);
+        pair.forEach(take);
+      }
+    }
     // 3. Walls: a creature that survives the hit blocks for free.
     for (const a of sorted) {
       if (blocks.has(a) || g.hasKw(a, 'menace')) continue;
@@ -2844,6 +3021,18 @@ export class Bot implements Agent {
       if (chumps.length < need) continue;
       blocks.set(a, chumps);
       chumps.forEach(take);
+    }
+
+    // 4b. A hit that takes a big bite out of what life is left: a spare token steps in front of it.
+    for (const a of sorted) {
+      if (blocks.has(a) || a.attackingPw !== undefined || g.hasKw(a, 'menace') || g.hasKw(a, 'trample')) continue;
+      const hit = hitDamage(g, a);
+      const commander = a.isCommander ? (d.commanderDamage.get(`${a.seat}:${commanderName(a)}`) ?? 0) + hit : 0;
+      if (hit < 4 || (hit * 4 < d.life && commander < 14)) continue;
+      const spare = available.filter((b) => b.token && g.canBlock(b, a) && threat(g, b) <= 1.5).sort((x, y) => threat(g, x) - threat(g, y))[0];
+      if (!spare) continue;
+      blocks.set(a, [spare]);
+      take(spare);
     }
 
     // 5. Protect our planeswalkers, and battles we protect: chump the biggest attackers on one that would fall,
