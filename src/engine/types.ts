@@ -237,10 +237,14 @@ export type Effect = EffectBody & {
     sacLand?: boolean;
     /** "Discard your hand" as part of the cost (Null Brooch). */
     discardHand?: boolean;
-    /** "Activate only once each turn." */
-    once?: boolean;
+    /** "Activate only once each turn" (Aggressive Mining). */
+    onceTurn?: boolean;
     /** "Activate only during your turn." */
     yourTurn?: boolean;
+    /** Only once for as long as the permanent stays on the battlefield (power-up, a prepared creature's spell). */
+    once?: boolean;
+    /** Power-up: costs less by the permanent's own mana cost if it entered this turn. */
+    powerUp?: boolean;
   };
 };
 
@@ -558,6 +562,14 @@ export type EffectBody =
   | { kind: 'baseSize'; p: number; t: number }
   /** You get this many energy counters (rule 122.1, 107.14). -1: "that many" / X. */
   | { kind: 'energy'; n: number }
+  /** Empower Jace N: N loyalty counters on a Jace token you control, creating it first if you have none (classifyNewSets.ts). */
+  | { kind: 'empower'; n: number }
+  /** Blight N: that player puts N -1/-1 counters on a creature they control. */
+  | { kind: 'blightCreature'; n: number; who: 'you' | 'opponents' }
+  /** Connive (rule 701.50): draw, discard, and a +1/+1 counter if a nonland card was discarded. `self`: the source connives, else your best creature. */
+  | { kind: 'connive'; self: boolean }
+  /** Recruit: draw a card, then discard a card; a 1/1 Human Soldier token if the discarded card was a nonland. */
+  | { kind: 'recruit' }
   /** Energy you would get is doubled (Aether Refinery: mult 2) or increased (Izzet Generatorium: plus 1). */
   | { kind: 'energyBoost'; mult: number; plus: number }
   /** Charge counters: on the source, or on another target artifact you control. */
@@ -949,6 +961,8 @@ export interface Casting {
   fromTurn?: number;
   /** Flashback paid by sacrificing this many creatures (Dread Return). */
   flashbackSac?: number;
+  /** Beam me up: flashback that also returns a creature you control to its owner's hand. */
+  flashbackBounce?: boolean;
   /** "You may cast ~ as though it had flash by tapping three untapped creatures you control with flying" (Tegwyll's Scouring). */
   flashByTapping?: number;
 }
@@ -1057,6 +1071,8 @@ export interface SimCard {
   land?: LandInfo;
   /** X-cost creature that enters with X +1/+1 counters (Hangarback Walker, Stonecoil Serpent). */
   entersWithX?: boolean;
+  /** Enters with this many -1/-1 counters on it (Lorwyn Eclipsed). */
+  entersShrunk?: number;
   /** Planeswalkers: loyalty counters it enters with. */
   loyalty?: number;
   /** Ward's cost as printed (rule 702.21): mana, life, cards to discard or permanents to sacrifice. Ward without one here costs {2}. */
@@ -1192,7 +1208,9 @@ export interface SimCard {
      * cleave (702.148, `cost` replaces the mana cost), replicate (702.56, a copy per payment), casualty (702.153, sacrifice a
      * creature with power `casualty` or more for a copy).
      */
-    as?: 'entwine' | 'buyback' | 'bargain' | 'gift' | 'cleave' | 'replicate' | 'casualty';
+    as?: 'entwine' | 'buyback' | 'bargain' | 'gift' | 'cleave' | 'replicate' | 'casualty' | 'teamwork';
+    /** Teamwork N: tap untapped creatures you control with total power N or more for the stronger version. */
+    teamwork?: number;
     gift?: 'card' | 'fish' | 'extraTurn' | 'food' | 'treasure' | 'octopus';
     casualty?: number;
   };

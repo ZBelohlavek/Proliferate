@@ -626,7 +626,7 @@ export const DECK_RULES: Record<string, CardRule> = {
     why: 'X was not counted, and the ability was unread. The engine gives away what hurts its controller first, then the least valuable.',
   },
   'Aggressive Mining': {
-    effects: [{ kind: 'noLands', when: 'static' }, { kind: 'draw', n: 2, when: 'activated', activation: act(cost(0), false, { sacLand: true, once: true }) }],
+    effects: [{ kind: 'noLands', when: 'static' }, { kind: 'draw', n: 2, when: 'activated', activation: act(cost(0), false, { sacLand: true, onceTurn: true }) }],
     notes: ["You can't play lands", 'Sacrifice a land: draw two cards, once each turn'],
     why: 'Unread before.',
   },

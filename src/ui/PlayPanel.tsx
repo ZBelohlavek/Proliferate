@@ -803,7 +803,7 @@ function actionLabel(g: Game, a: Action): string {
       if (a.from === 'madness' || a.from === 'miracle') return `Cast ${a.card.name} for its ${a.from} cost ${costText(g.castCard(a.card, a.from))}`;
       if (a.kick) {
         const k = a.card.kicker!;
-        const how = k.offspring ? 'with offspring' : k.as === 'replicate' ? `replicated ${a.kick}×` : k.as ? { entwine: 'entwined', buyback: 'with buyback', bargain: 'bargained', gift: 'promising the gift', cleave: 'with cleave', casualty: 'with casualty', replicate: '' }[k.as] : k.multi ? `kicked ${a.kick}×` : 'kicked';
+        const how = k.offspring ? 'with offspring' : k.as === 'replicate' ? `replicated ${a.kick}×` : k.as ? { entwine: 'entwined', buyback: 'with buyback', bargain: 'bargained', gift: 'promising the gift', cleave: 'with cleave', casualty: 'with casualty', teamwork: 'with teamwork', replicate: '' }[k.as] : k.multi ? `kicked ${a.kick}×` : 'kicked';
         return `Cast ${a.card.name} ${how} ${costText(g.kickedCard(a.card, a.kick))}`;
       }
       if (a.from !== 'graveyard') return `Cast ${a.card.name} ${costText(a.card)}`;

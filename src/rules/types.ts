@@ -182,6 +182,8 @@ export interface Perm {
   activations: number;
   /** Once-per-turn triggers already used this turn. */
   usedThisTurn: Effect[];
+  /** Abilities that can be activated only once while this stays on the battlefield and have been (power-up, a prepared creature's spell). */
+  usedOnce?: Effect[];
   /** For lands: what they tap for. */
   landInfo?: LandInfo;
   /** Combat: seat of the player this creature is attacking, or null. */
