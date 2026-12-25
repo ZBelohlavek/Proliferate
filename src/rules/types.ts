@@ -231,6 +231,20 @@ export interface PlayerState {
   revoltTurn?: number;
   /** Deflecting Palm: the next damage from one source to this player this turn is prevented (`reflect`: and dealt to that source's controller). */
   preventNext?: { reflect: boolean; card: SimCard };
+  /** Desert Warfare: Desert cards that went to this player's graveyard, due back at their next end step. */
+  desertsDue?: SimCard[];
+  /** Noncombat damage this player's sources dealt to opponents this turn (Chandra's Incinerator). */
+  noncombatDealt?: { turn: number; n: number };
+  /** Gideon's Sacrifice: this turn, damage to this player and their permanents is dealt to this permanent instead. */
+  pariahTurn?: { turn: number; id: number };
+  /** Past in Flames: cards of this kind in this player's graveyard have flashback this turn. */
+  graveyardCastTurn?: { turn: number; what: 'instantSorcery' | 'nonland' };
+  /** Overmaster: this player's next instant or sorcery spell this turn can't be countered. */
+  nextUncounterable?: number;
+  /** Lurrus, Exploration Broodship: the turn the once-a-turn graveyard permission was last used. */
+  graveyardOnceTurn?: number;
+  /** Comeuppance: this turn, damage opponents' sources would deal to this player is prevented and dealt back. */
+  comeuppance?: { turn: number; card: SimCard };
   /** Cosmic Intervention: on this turn number, this player's permanents going to a graveyard are exiled and return at the next end step. */
   deathShield?: number;
   /** Creature spells and instant or sorcery spells cast this turn ("the first creature spell you cast each turn"). */
@@ -377,6 +391,8 @@ export interface StackItem {
   label: string;
   /** Cast with flashback (or escape, disturb): exiled when it leaves the stack. */
   flashback?: boolean;
+  /** This spell can't be countered (Overmaster's next instant or sorcery). */
+  noCounter?: boolean;
   /** Cast with escape (rule 702.138c: it "escaped"). */
   escaped?: boolean;
   /** Cast from the graveyard with Noctis: the permanent enters with a finality counter (exiled instead of going to a graveyard). */
@@ -384,7 +400,7 @@ export interface StackItem {
   /** A copy of a spell (rule 707.10): it ceases to exist instead of going anywhere when it leaves the stack. */
   copy?: boolean;
   /** Cast with an alternative cost that changes what happens on resolution (evoke, dash, blitz, warp, impending). */
-  alt?: 'evoke' | 'dash' | 'blitz' | 'warp' | 'impending';
+  alt?: 'evoke' | 'dash' | 'blitz' | 'warp' | 'impending' | 'bestow';
   /** Buyback paid (rule 702.27): it returns to its owner's hand as it resolves. */
   buyback?: boolean;
   /** Gift promised (rule 702.174): the opponent who gets it, before the spell's other effects. */
@@ -488,7 +504,7 @@ export interface ChoiceOption {
   value?: number;
 }
 
-export type ChooseReason = 'bottom' | 'discard' | 'tutor' | 'recursion' | 'sacrifice' | 'ramp' | 'extraLand' | 'counters' | 'fighter' | 'clone' | 'cheat' | 'take' | 'scry' | 'mutate' | 'manifest' | 'blink' | 'pitch' | 'untap' | 'entomb' | 'exileCard' | 'torment' | 'station' | 'player' | 'impulse' | 'freeCast' | 'rearrange' | 'cipher' | 'gift' | 'hideaway' | 'copySpell' | 'payCost' | 'protector' | 'legend' | 'stack' | 'pileSplit' | 'pilePick' | 'plotDig' | 'shellGame' | 'creatureType' | 'giveCard' | 'color' | 'pickAway';
+export type ChooseReason = 'donate' | 'landFromHand' | 'bottom' | 'discard' | 'tutor' | 'recursion' | 'sacrifice' | 'ramp' | 'extraLand' | 'counters' | 'fighter' | 'clone' | 'cheat' | 'take' | 'scry' | 'mutate' | 'manifest' | 'blink' | 'pitch' | 'untap' | 'entomb' | 'exileCard' | 'torment' | 'station' | 'player' | 'impulse' | 'freeCast' | 'rearrange' | 'cipher' | 'gift' | 'hideaway' | 'copySpell' | 'payCost' | 'protector' | 'legend' | 'stack' | 'pileSplit' | 'pilePick' | 'plotDig' | 'shellGame' | 'creatureType' | 'giveCard' | 'color' | 'pickAway';
 export type ConfirmReason = 'mulligan' | 'commandZone' | 'animate' | 'payTax' | 'mayPay' | 'discardOrLose';
 
 export type Decision =
