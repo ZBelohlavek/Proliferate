@@ -183,6 +183,12 @@ const TREASURE_PERM: SimCard = {
 /** Library cards (after the opening hand) counted as "early" for card stats. */
 const EARLY_LIBRARY_CARDS = 8;
 const STARTING_LIFE = 40; // rule 903.7
+/** Effects resolved by resolveDeck (typesDecks.ts). */
+const DECK_KINDS = new Set<string>([
+  'exileAttached', 'pariah', 'landFromHand', 'powerstone', 'wipeRamp', 'landCreature', 'valakutEnd', 'donate', 'exchange', 'swapForSpell',
+  'auction', 'discardHand', 'graveyardCast', 'nextUncounterable', 'exileDiscarded', 'converterCash', 'tripleTriad', 'attachEquipment',
+  'darkness', 'winota', 'phaseSubject', 'splitUp', 'equipmentDig', 'digOne', 'fetchDesert', 'exileUntilLeaves', 'comeuppance', 'oppTokens',
+]);
 const COMMANDER_DAMAGE = 21; // rule 903.10a
 const MAX_HAND = 7;
 
@@ -359,6 +365,11 @@ export class Game {
         while (!this.over && this.extraTurns.length && this.extraTurnsTaken < 12) {
           const extra = this.players[this.extraTurns.shift()!];
           if (!extra.alive) continue;
+          // Trouble in Pairs: an opponent's extra turn is skipped.
+          if (this.kindsInGame.has('skipExtraTurns') && this.opponents(extra).some((o) => this.statics(o, 'skipExtraTurns') > 0)) {
+            this.say(`${extra.name}'s extra turn is skipped.`);
+            continue;
+          }
           this.extraTurnsTaken++;
           this.say(`${extra.name} takes an extra turn.`);
           this.inExtraTurn = true;
@@ -594,6 +605,9 @@ export class Game {
     // Suspend (rule 702.62): a time counter comes off each suspended card; with the last, it is cast.
     if (p.held?.some((h) => h.way === 'suspend')) this.suspendUpkeep(p);
     if (this.kindsInGame.has('upkeepCost')) this.upkeepCosts(p);
+    if (this.kindsInGame.has('hostUpkeep')) this.hostUpkeeps(p);
+    // Felidar Sovereign: 40 or more life at your upkeep wins.
+    if (this.kindsInGame.has('winAtLife') && p.battlefield.some((q) => q.card.effects.some((e) => e.kind === 'winAtLife' && e.when === 'static' && p.life >= e.min))) this.winGame(p, 'their life total');
     this.fireStep(p, 'upkeep');
     this.graveyardMark = this.players.map((q) => q.graveyard.length);
     if (this.anyCurse) {
@@ -693,6 +707,7 @@ export class Game {
     }
     this.endTemporaryTokens();
     this.endStepSacrifices();
+    if (p.desertsDue) this.desertsReturn(p);
     this.fireStep(p, 'end');
     yield* this.priority();
     if (this.stopped(p)) return;
@@ -760,6 +775,7 @@ export class Game {
           this.say(`${p.name} draws an extra card.`);
         }
       }
+      if (this.kindsInGame.has('drawReplace') && this.drawReplaced(p)) continue;
       const c = p.library.shift();
       if (!c) {
         if (this.statics(p, 'winOnEmptyDraw') > 0) {
@@ -855,7 +871,7 @@ export class Game {
     let n = 0;
     for (const q of p ? [p] : this.players) {
       if (!q.alive) continue;
-      for (const perm of q.battlefield) for (const e of perm.card.effects) if (e.kind === kind && e.when === 'static') n++;
+      for (const perm of q.battlefield) for (const e of perm.card.effects) if (e.kind === kind && e.when === 'static' && (!e.ifCond || this.condHolds(q, perm, e.ifCond))) n++;
     }
     return n;
   }
@@ -875,6 +891,7 @@ export class Game {
 
   private sacrificed(p: PlayerState, gone?: Perm) {
     this.fire(p, 'sacrifice');
+    if (gone?.landInfo && !gone.token) this.desertBuried(p, realCard(gone));
     // Trail of Crumbs, Camellia: "whenever you sacrifice a Food".
     if (gone && isFood(gone.card) && this.kindsInGame.has('when:sacrificeFood')) this.fire(p, 'sacrificeFood');
     // Mayhem Devil: "whenever a player sacrifices a permanent"; Bloodroot Apothecary: "whenever an opponent sacrifices".
@@ -1007,7 +1024,7 @@ export class Game {
     if (this.stack.some((s) => s.kind === 'spell' && s.card.keywords.includes('split second'))) return actions;
     const sorcery = this.sorcerySpeed(p);
 
-    if (sorcery && p.landsPlayed < 1 + this.statics(p, 'extraLand')) {
+    if (sorcery && this.landDropLeft(p)) {
       for (const card of new Set(p.hand)) {
         if (card.isLand && card.land) actions.push({ type: 'land', card, back: false });
         else if (card.backLand) actions.push({ type: 'land', card, back: true });
@@ -1020,7 +1037,7 @@ export class Game {
 
     const mana = this.availableMana(p);
     // Rule of Law: one spell a turn. Drannith Magistrate: no casting from the command zone.
-    const mayCast = !(p.spellsThisTurn >= 1 && this.statics(null, 'spellLimit') > 0);
+    const mayCast = !this.spellLimited(p);
     const locked = this.opponents(p).some((o) => this.statics(o, 'commandLock') > 0);
     let mutateHosts: boolean | undefined;
     // Looked up once per call: scanning every battlefield for each card is what slowed games after the lockouts landed.
@@ -1174,7 +1191,10 @@ export class Game {
   private canActivate(p: PlayerState, perm: Perm, e: Effect, sorcery: boolean, checkLock = true): boolean {
     if (perm.activations >= 20) return false;
     if (checkLock && this.kindsInGame.has('abilityLock') && this.abilitiesLocked(p, perm.card)) return false;
+    if (this.anyAttached && this.auraSilenced(perm, e.kind === 'mana')) return false;
     if (e.kind === 'equip') {
+      if (e.once && perm.usedThisTurn.includes(e)) return false;
+      if (e.cost?.life && p.life <= e.cost.life + 5) return false;
       // Equip: sorcery speed, target creature you control (rule 702.6).
       if (e.aura || !sorcery) return false;
       if (!p.battlefield.some((q) => q.card.isCreature && q.id !== perm.attachedTo && q !== perm)) return false;
@@ -1201,6 +1221,11 @@ export class Game {
     if (act.tap && (perm.tapped || (perm.sick && perm.card.isCreature && !this.hasKw(perm, 'haste')))) return false;
     if (act.cost.life >= p.life && act.cost.life > 0) return false;
     if (act.sorcery && !sorcery) return false;
+    if (act.yourTurn && this.activeSeat !== p.seat) return false;
+    if (e.kind === 'converterCash' && !(this.exiledWith.get(perm.id) ?? []).some((r) => this.players[r.owner].exile.includes(r.card))) return false;
+    if (e.kind === 'donate' && this.opponents(p).length === 0) return false;
+    if (act.once && perm.usedThisTurn.includes(e)) return false;
+    if (act.sacLand && !p.battlefield.some((q) => q.landInfo)) return false;
     if (act.energy && p.energy < Math.max(1, act.energy)) return false;
     if (act.charge && (perm.charge ?? 0) < act.charge) return false;
     if (act.discard && p.hand.length < act.discard) return false;
@@ -1213,6 +1238,14 @@ export class Game {
     if (this.planPayment(p, act.cost, 0, this.abilityDiscount(p, perm, e), act.tap ? perm : undefined, true) === null) return false;
     const candidates = this.aimAs(perm.card, p.seat, true, () => this.targetCandidates(p, e, perm));
     return candidates === null || candidates.length > 0;
+  }
+
+  /** Arrest, Faith's Fetters: an Aura on this permanent stops its activated abilities (mana abilities too, unless the Aura spares them). */
+  private auraSilenced(perm: Perm, mana: boolean): boolean {
+    for (const a of this.attachments(perm)) for (const f of a.card.effects) {
+      if (f.kind === 'equip' && f.noAbilities && !(mana && f.noAbilities === 'nonMana')) return true;
+    }
+    return false;
   }
 
   /** Does every targeted part of this spell have something to target? (rule 601.2c) */
@@ -1232,7 +1265,7 @@ export class Game {
   private *perform(p: PlayerState, action: Action, x: number): Flow<boolean> {
     switch (action.type) {
       case 'land': {
-        if (action.from) return this.sorcerySpeed(p) && p.landsPlayed < 1 + this.statics(p, 'extraLand') && this.playLandFrom(p, action.card, action.from);
+        if (action.from) return this.sorcerySpeed(p) && this.landDropLeft(p) && this.playLandFrom(p, action.card, action.from);
         const zone = action.fromGraveyard ? p.graveyard : p.hand;
         const idx = zone.indexOf(action.card);
         if (idx === -1 || (action.fromGraveyard && !this.graveyardPermission(p, action.card))) return false;
@@ -1242,6 +1275,7 @@ export class Game {
         this.say(`${p.name} plays ${action.back ? action.card.backLand!.name : action.card.name}${action.fromGraveyard ? ' from their graveyard' : ''}.`);
         this.putLand(p, action.card, info);
         p.landsPlayed++;
+        if (this.kindsInGame.has('when:opponentLandfall')) this.fireOpponents(p, 'opponentLandfall');
         p.castNames.add(action.card.name);
         return true;
       }
@@ -1399,6 +1433,8 @@ export class Game {
   hasFlashFor(p: PlayerState, card: SimCard, selfTap = true): boolean {
     if (selfTap && card.casting?.flashByTapping && this.untappedFlyers(p).length >= card.casting.flashByTapping) return true;
     const castCreature = p.creatureCastTurn === this.turnNumber;
+    // Colossal Rattlewurm: flash as long as you control a Desert.
+    if (card.effects.some((e) => e.kind === 'selfKeyword' && e.keyword === 'flash' && e.cond === 'desert') && this.desertCount(p) > 0) return true;
     if (this.kindsInGame.has('flashGrant')) {
       for (const perm of p.battlefield) for (const e of perm.card.effects) if (e.kind === 'flashGrant' && e.when === 'static' && flashCovers(e.what, card, castCreature)) return true;
     }
@@ -1551,11 +1587,12 @@ export class Game {
       return;
     }
     this.toGraveyard(p, card, false);
+    this.desertBuried(p, card);
     if (this.kindsInGame.has('when:discard')) {
       // "Whenever you discard a creature card" (Wharf Infiltrator): the discarded card decides.
       for (const perm of p.battlefield) {
         const hits = perm.card.effects.filter((e) => e.when === 'discard' && (!e.castFilter || matchesFilter(card, e.castFilter)));
-        if (hits.length) this.trigger(p, perm.card, perm.id, hits, 1);
+        if (hits.length) this.trigger(p, perm.card, perm.id, hits, 1, null, undefined, { card, owner: p.seat });
       }
     }
   }
@@ -1841,6 +1878,7 @@ export class Game {
     for (const perm of p.battlefield) {
       for (const e of perm.card.effects) {
         if (e.kind !== 'playTop' || e.when !== 'static') continue;
+        if (e.ifCond && !this.condHolds(p, perm, e.ifCond)) continue;
         if (!matchesKind(card, e.what)) continue;
         if (e.subtypes && !e.subtypes.some((s) => hasSubtype(card, s))) continue;
         if (e.coven && new Set(p.battlefield.filter((q) => q.card.isCreature).map((q) => this.power(q))).size < 3) continue;
@@ -1890,7 +1928,7 @@ export class Game {
 
   /** The playable cards of a permission to play from exile or the top of the library, as legal actions. */
   private exileActions(p: PlayerState, sorcery: boolean, actions: Action[], consider: (card: SimCard, from: 'exile' | 'library') => boolean) {
-    const landDrop = sorcery && p.landsPlayed < 1 + this.statics(p, 'extraLand');
+    const landDrop = sorcery && this.landDropLeft(p);
     const seen = new Set<SimCard>();
     for (const m of this.exilePlayable(p)) {
       if (seen.has(m.card) || !matchesKind(m.card, m.only ?? 'any')) continue;
@@ -1927,6 +1965,7 @@ export class Game {
     const perm = this.putLand(p, card, card.land!);
     if (owner !== p) perm.owner = owner.seat;
     p.landsPlayed++;
+    if (this.kindsInGame.has('when:opponentLandfall')) this.fireOpponents(p, 'opponentLandfall');
     p.castNames.add(card.name);
     return true;
   }
@@ -2298,7 +2337,8 @@ export class Game {
       for (const e of perm.card.effects) {
         if (e.kind !== 'graveyardPlay' || e.when !== 'static') continue;
         let ok = false;
-        if (e.what === 'lands') ok = card.isLand;
+        if (e.once) ok = !card.isLand && !card.isInstant && !card.isSorcery && this.activeSeat === p.seat && p.graveyardOnceTurn !== this.turnNumber && (e.maxCmc === undefined || card.cmc <= e.maxCmc) && (!e.sacLand || p.battlefield.some((q) => q.landInfo));
+        else if (e.what === 'lands') ok = card.isLand;
         else if (e.what === 'artifacts') ok = card.isArtifact && !card.isLand;
         else ok = permanentTypes(card).some((t) => !p.graveyardTypes?.has(t));
         if (ok && (!best || (e.lifeCost ?? 0) < best.life)) best = { life: e.lifeCost ?? 0, ...(e.finality ? { finality: true } : {}) };
@@ -2311,6 +2351,12 @@ export class Game {
   private useGraveyardPermission(p: PlayerState, card: SimCard) {
     const own = p.battlefield.some((q) => q.card.effects.some((e) => e.kind === 'graveyardPlay' && e.when === 'static' && (e.what === 'lands' ? card.isLand : e.what === 'artifacts' && card.isArtifact)));
     if (own) return;
+    const once = card.isLand ? undefined : p.battlefield.flatMap((q) => q.card.effects).find((e) => e.kind === 'graveyardPlay' && e.when === 'static' && e.once);
+    if (once && once.kind === 'graveyardPlay') {
+      p.graveyardOnceTurn = this.turnNumber;
+      if (once.sacLand) this.sacrificeLand(p, card.name);
+      return;
+    }
     const type = permanentTypes(card).find((t) => !p.graveyardTypes?.has(t));
     if (type) (p.graveyardTypes ??= new Set()).add(type);
   }
@@ -2327,6 +2373,7 @@ export class Game {
       if (use.discardLand && !p.hand.some((c) => c.isLand)) return false;
       return true;
     }
+    if (this.graveyardGrant(p, card)) return true;
     const permission = this.graveyardPermission(p, card);
     return !!permission && p.life > permission.life;
   }
@@ -2360,6 +2407,13 @@ export class Game {
     }
     if (!p.graveyard.includes(card)) return true;
     p.graveyard.splice(p.graveyard.indexOf(card), 1);
+    if (use.effects) {
+      // "Exile this card from your graveyard: ..." (Colossal Rattlewurm).
+      p.exile.push(card);
+      this.say(`${p.name} exiles ${card.name} from their graveyard.`);
+      this.trigger(p, card, null, use.effects);
+      return true;
+    }
     if (use.to === 'hand') {
       p.hand.push(card);
       this.say(`${p.name} returns ${card.name} from their graveyard to their hand.`);
@@ -2425,6 +2479,7 @@ export class Game {
     this.lastMilled = milled;
     for (const card of milled) this.toGraveyard(v, card, false);
     this.say(`${v.name} mills ${count} card${count > 1 ? 's' : ''} (${v.library.length} left).`);
+    if (this.kindsInGame.has('millLands') || this.kindsInGame.has('desertReturn')) this.milledLands(v, milled);
     // "Whenever an opponent mills one or more cards" (Lo and Li), "whenever you mill" (Devourer of Memory).
     if (this.kindsInGame.has('when:milled')) {
       const creature = milled.some((c) => c.isCreature);
@@ -2517,6 +2572,7 @@ export class Game {
     for (const perm of p.battlefield) {
       if (perm === exclude) continue;
       if (locks && this.abilitiesLocked(p, perm.card, lockers)) continue;
+      if (this.anyAttached && this.auraSilenced(perm, true)) continue;
       if (perm.landInfo) {
         if (perm.tapped) continue;
         const perArtifact = perm.card.effects.some((e) => e.kind === 'mana' && e.perArtifact);
@@ -2918,7 +2974,19 @@ export class Game {
     return c.either ? (!!c.sacrifice && sac) || (!!c.discard && disc) : sac && disc;
   }
 
-  private sacrificeChoices(p: PlayerState, what: 'creature' | 'artifact' | 'artifactOrCreature'): Perm[] {
+  /** The land `p` gives up first: a tapped basic, then any basic, then the least valuable. */
+  private sacrificeLand(p: PlayerState, source: string): Perm | null {
+    const lands = p.battlefield.filter((q) => q.landInfo);
+    const land = lands.find((q) => q.tapped && q.card.isBasic) ?? lands.find((q) => q.card.isBasic) ?? lands.find((q) => q.tapped) ?? lands[0];
+    if (!land) return null;
+    this.say(`${p.name} sacrifices ${land.card.name} (${source}).`);
+    this.removePerm(land, 'graveyard');
+    this.sacrificed(p, land);
+    return land;
+  }
+
+  private sacrificeChoices(p: PlayerState, what: 'creature' | 'artifact' | 'artifactOrCreature' | 'land'): Perm[] {
+    if (what === 'land') return p.battlefield.filter((q) => q.landInfo);
     return p.battlefield.filter((q) => (what !== 'artifact' && q.card.isCreature) || (what !== 'creature' && q.card.isArtifact));
   }
 
@@ -3019,6 +3087,7 @@ export class Game {
         // Each Treasure is its own source (two mana with Goldspan Dragon) and is sacrificed on its own: Korvold and Juri trigger once for each.
         p.treasures -= 1;
         this.sacrificed(p);
+        if (this.kindsInGame.has('when:sacrificeTreasure')) this.fire(p, 'sacrificeTreasure');
         if (this.kindsInGame.has('when:permDies')) this.permDied(null, p.seat);
       }
     }
@@ -3326,8 +3395,20 @@ export class Game {
       }
       case 'counter':
         return this.stack.filter((s) => s.kind === 'spell' && counterMatches(e.target, s.card) && (e.cmc === undefined || s.card.cmc === e.cmc) && !s.card.keywords.includes('uncounterable') && !this.uncounterable(s)).map((s) => ({ kind: 'stack', id: s.id }));
+      case 'exchange': {
+        // The opponent's permanent to take; what is given for it is chosen as the exchange resolves.
+        const mine = p.battlefield.filter((q) => !q.emblem && (e.mine === 'self' ? q === src : e.mine === 'land' ? !!q.landInfo : e.mine === 'nonland' ? !q.landInfo && !q.card.isLand : true));
+        const out: Target[] = [];
+        for (const o of this.opponents(p)) for (const q of o.battlefield) {
+          if (q.emblem || !this.canTarget(p, q)) continue;
+          if (e.theirs === 'land' ? !q.landInfo : e.theirs === 'nonland' ? !!q.landInfo || q.card.isLand : false) continue;
+          if (e.sameType && !mine.some((m) => permanentTypes(m.card).some((t) => permanentTypes(q.card).includes(t)))) continue;
+          out.push({ kind: 'perm', id: q.id });
+        }
+        return mine.length ? out : [];
+      }
       case 'pump': {
-        if (e.self) return null;
+        if (e.self || e.subject || e.equipped) return null;
         const out: Target[] = [];
         for (const perm of this.allPerms()) if (perm.card.isCreature && this.canTarget(p, perm)) out.push({ kind: 'perm', id: perm.id });
         return out;
@@ -3555,7 +3636,7 @@ export class Game {
         : from === 'crewed'
         ? { ...card, isCreature: true }
         : from === 'alt'
-        ? { ...card, cost: { ...card.altCost!.mana, life: card.altCost!.mana.life + (card.altCost!.life ?? 0) }, effects: card.altCost!.effects ?? card.effects }
+        ? { ...card, cost: { ...card.altCost!.mana, life: card.altCost!.mana.life + (card.altCost!.life ?? 0) }, effects: card.altCost!.effects ?? card.effects, ...(card.altCost!.bestow ? { isCreature: false, typeLine: `${card.typeLine} Aura` } : {}) }
         : from === 'foretell'
         ? { ...card, cost: card.casting?.foretell?.cost ?? card.cost, effects: card.casting?.foretell?.effects ?? card.effects }
         : from === 'plot' || from === 'free'
@@ -3604,7 +3685,8 @@ export class Game {
     if (mutate && (!card.mutate || (from === 'graveyard' && !card.mutate.fromGraveyard))) return false;
     if (from === 'alt' && !(card.altCost && this.altCostAllowed(p, card))) return false;
     /** How it is cast from the graveyard: flashback, the card's own keyword (escape, retrace, disturb), or a permission (Muldrotha). */
-    const graveyardWay = !flashback ? null : card.flashback ? 'flashback' : card.graveyard?.how === 'cast' ? card.graveyard.label : 'permission';
+    const grant = flashback && !card.flashback && card.graveyard?.how !== 'cast' && !this.graveyardPermission(p, card) ? this.graveyardGrant(p, card) : null;
+    const graveyardWay = !flashback ? null : card.flashback ? 'flashback' : card.graveyard?.how === 'cast' ? card.graveyard.label : grant ? 'grant' : 'permission';
     let finality = false;
     let escaped = false;
     // Emerge: the sacrificed creature (or artifact) is chosen first, since it sets the price (rule 702.119).
@@ -3640,7 +3722,7 @@ export class Game {
       attachTo = yield* ask<Target | null>({ kind: 'target', seat: p.seat, prompt: `Curse which player with ${card.name}?`, card, effect: null, candidates, cancellable: true });
       if (!attachTo || !candidates.some((c) => sameTarget(c, attachTo!))) return false;
     }
-    if (permanent && isAura(card)) {
+    if (permanent && isAura(from === 'alt' && card.altCost?.bestow ? priced : card)) {
       const candidates = this.aimAs(card, p.seat, false, () => this.auraCandidates(p)).filter(affordable);
       if (!candidates.length) return false;
       attachTo = yield* ask<Target | null>({ kind: 'target', seat: p.seat, prompt: `Enchant which creature with ${card.name}?`, card, effect: null, candidates, cancellable: true });
@@ -3755,7 +3837,7 @@ export class Game {
       }
     }
     if (graveyardWay && graveyardWay !== 'flashback' && graveyardWay !== 'permission') {
-      const use = card.graveyard!;
+      const use = grant ? { exileOthers: grant.escape, discardLand: grant.retrace } : card.graveyard!;
       // Escape: exile other cards from your graveyard. Retrace: discard a land card.
       if (use.exileOthers) {
         escaped = true;
@@ -3832,13 +3914,17 @@ export class Game {
       if (via.copy) item.copy = true;
       if (via.exileAfter) item.exileAfter = true;
     }
-    if (graveyardWay === 'flashback' || (graveyardWay !== 'permission' && card.graveyard?.exiled && flashback)) item.flashback = true;
+    if (graveyardWay === 'flashback' || (graveyardWay === 'grant' && !grant?.escape && !grant?.retrace) || (graveyardWay !== 'permission' && card.graveyard?.exiled && flashback)) item.flashback = true;
+    if (p.nextUncounterable === this.turnNumber && (card.isInstant || card.isSorcery)) {
+      item.noCounter = true;
+      p.nextUncounterable = undefined;
+    }
     if (finality) item.finality = true;
     if (escaped) item.escaped = true;
     if (mutateOnto !== undefined) item.mutateOnto = mutateOnto;
     if (from === 'alt' && card.altCost) {
       const a = card.altCost;
-      const how = a.evoke ? 'evoke' : a.dash ? 'dash' : a.blitz ? 'blitz' : a.warp ? 'warp' : a.impending ? 'impending' : undefined;
+      const how = a.evoke ? 'evoke' : a.dash ? 'dash' : a.blitz ? 'blitz' : a.warp ? 'warp' : a.impending ? 'impending' : a.bestow ? 'bestow' : undefined;
       if (how) item.alt = how;
     }
     if (kicks && card.kicker?.as !== 'replicate' && card.kicker?.as !== 'casualty') item.kicked = kicks;
@@ -3955,6 +4041,9 @@ export class Game {
       if (!plan && !byEnergy) return false;
       if (byEnergy && (!plan || p.energy >= 6)) this.payEnergy(p, 3);
       else this.commitPayment(p, plan!);
+      // "Equip—Pay 3 life. Activate only once each turn" (Dark Knight's Greatsword).
+      if (e.cost?.life) p.life -= e.cost.life;
+      if (e.once) perm.usedThisTurn.push(e);
       perm.activations++;
       this.stack.push({ id: this.nextId++, kind: 'ability', controller: p.seat, card: perm.card, effects: [], targets: [], x: 0, isCommander: false, sourceId: perm.id, attachTo: t, label: `Equip ${perm.card.name}` });
       this.say(`${p.name} equips ${perm.card.name} to ${this.describeTarget(t)}.`);
@@ -4041,6 +4130,13 @@ export class Game {
       perm.charge = (perm.charge ?? 0) - act.charge;
       this.refreshStation(perm);
     }
+    if (act.once) perm.usedThisTurn.push(e);
+    if (act.sacLand) this.sacrificeLand(p, perm.card.name);
+    if (act.discardHand && p.hand.length) {
+      const gone = p.hand.splice(0);
+      for (const c of gone) this.discarded(p, c);
+      this.say(`${p.name} discards their hand (${gone.length}).`);
+    }
     if (act.discard) {
       const picks = yield* this.choose(p, 'discard', `Discard ${act.discard} card${act.discard > 1 ? 's' : ''} for ${perm.card.name}.`, p.hand.map((c) => ({ label: c.name, card: c })), act.discard, act.discard);
       const gone = picks.map((i) => p.hand[i]).filter(Boolean);
@@ -4101,6 +4197,8 @@ export class Game {
    */
   private trigger(controller: PlayerState, card: SimCard, sourceId: number | null, effects: Effect[], x = 0, left: Perm | null = null, subject?: number, about?: About, aboutSeat?: number) {
     if (!controller.alive || !effects.length) return;
+    // "For each quest counter on it" as it leaves (Yes Man): counted now, while the permanent is still known.
+    if (left && effects.some((e) => e.amountFrom === 'charge')) effects = effects.map((e) => (e.amountFrom === 'charge' ? this.withAmount(controller, e, left, x) : e));
     const src = left ?? this.findPerm(sourceId);
     const kept: Effect[] = [];
     const died = this.diedNow;
@@ -4165,6 +4263,7 @@ export class Game {
         if (e.targetedBy && (e.targetedBy === 'you') !== mine) return false;
         if (e.scope === 'self') return src === perm;
         if (e.castFilter === 'creature' && !perm.card.isCreature) return false;
+        if (e.ofType && !(e.selfToo && src === perm) && !(perm.card.isCreature && this.isType(perm, e.ofType))) return false;
         // Nadu: "this ability triggers only twice each turn", for each creature.
         if (e.perTurn) {
           if (perm.usedThisTurn.filter((u) => u === e).length >= e.perTurn) return false;
@@ -4172,7 +4271,7 @@ export class Game {
         }
         return true;
       });
-      if (hits.length) this.trigger(holder, src.card, src.id, hits);
+      if (hits.length) this.trigger(holder, src.card, src.id, hits, 0, null, perm.id);
     }
   }
 
@@ -4229,7 +4328,7 @@ export class Game {
     const times = this.triggerTimes(p, 'permanentEnters', entering.card);
     for (const perm of p.battlefield) {
       if (perm === entering) continue;
-      const hits = perm.card.effects.filter((e) => e.when === 'creatureEnters' && !(e.nontoken && entering.token) && (!e.ofType || this.isType(entering, e.ofType, perm)));
+      const hits = perm.card.effects.filter((e) => e.when === 'creatureEnters' && !(e.nontoken && entering.token) && (!e.ofType || this.isType(entering, e.ofType, perm)) && (!e.commanderOnly || entering.isCommander));
       if (!hits.length) continue;
       // Mana Echoes: "that share a creature type with it" is counted as the creature enters.
       const shared = hits.some((e) => e.kind === 'treasure' && e.shareType) ? this.sharingType(p, entering) : 0;
@@ -4462,6 +4561,13 @@ export class Game {
         const mv = spell?.card.cmc ?? about?.card.cmc ?? 0;
         return src !== null && mv < this.power(src);
       }
+      case 'delirium': return new Set(p.graveyard.flatMap((card) => cardTypes(card))).size >= 4;
+      case 'descend': return p.graveyard.filter((card) => !card.isInstant && !card.isSorcery).length >= c.min;
+      case 'yourLands': return this.landCount(p) >= c.min;
+      case 'attached': return src !== null && (src.attachedTo !== null || this.attachments(src).length > 0);
+      case 'modified': return src !== null && this.modified(src);
+      case 'halfLife': return p.life <= STARTING_LIFE / 2;
+      case 'srcAttacked': return src !== null && src.attackedTurn !== undefined && src.attackedTurn < this.turnNumber && src.attackedTurn >= this.turnNumber - this.players.length;
       case 'oppMonarch': return this.monarch !== null && this.monarch !== p.seat;
       case 'youMonarch': return this.monarch === p.seat;
       case 'notOwned': return p.battlefield.filter((q) => q.owner !== undefined && q.owner !== p.seat && !q.token).length >= c.min;
@@ -4538,6 +4644,7 @@ export class Game {
     perm.blocked = false;
     p.battlefield.push(perm);
     this.say(`${p.name} takes control of ${perm.card.name}.`);
+    this.controlChanged(perm, from, p);
   }
 
   // -------------------------------------------------------------------------
@@ -4893,7 +5000,7 @@ export class Game {
   }
 
   /** Put a permanent card onto the battlefield and note its enters triggers. */
-  private *enter(p: PlayerState, card: SimCard, isCommander: boolean, x: number, attachTo: Target | null, owner?: PlayerState, how?: 'token' | 'evoke' | 'dash' | 'blitz' | 'warp' | 'impending', kicks = 0): Flow<Perm | null> {
+  private *enter(p: PlayerState, card: SimCard, isCommander: boolean, x: number, attachTo: Target | null, owner?: PlayerState, how?: 'token' | 'evoke' | 'dash' | 'blitz' | 'warp' | 'impending' | 'bestow', kicks = 0): Flow<Perm | null> {
     const perm = this.makePerm(p, kicks ? this.kickedCard(card, kicks) : card, how === 'token');
     perm.card = card;
     if (kicks) perm.kicked = kicks;
@@ -4926,6 +5033,15 @@ export class Game {
       }
       perm.cursing = seat;
       this.anyCurse = true;
+    }
+    // Bestow (rule 702.103): an Aura while its creature is there; without one it resolves as a creature.
+    if (how === 'bestow' && card.altCost?.bestow) {
+      const host = attachTo && attachTo.kind === 'perm' ? this.findPerm(attachTo.id) : null;
+      if (host && this.canTarget(p, host)) {
+        perm.reconfigured = card;
+        card = this.castCard(card, 'alt');
+        perm.card = card;
+      }
     }
     if (isAura(card)) {
       const host = attachTo && attachTo.kind === 'perm' ? this.findPerm(attachTo.id) : null;
@@ -5136,6 +5252,8 @@ export class Game {
   /** Seats that goaded this creature, including static goad (Baeloth Barrityl). */
   goaders(perm: Perm): number[] {
     const seats = [...(perm.goadedBy ?? [])];
+    // Redemption Arc, Martial Impetus: "enchanted creature is goaded", by the Aura's controller (rule 701.15).
+    if (this.anyAttached) for (const a of this.attachments(perm)) if (a.seat !== perm.seat && !seats.includes(a.seat) && a.card.effects.some((e) => e.kind === 'equip' && e.goaded)) seats.push(a.seat);
     if (this.kindsInGame.has('goad')) {
       for (const o of this.opponents(this.players[perm.seat])) {
         if (seats.includes(o.seat)) continue;
@@ -5202,7 +5320,9 @@ export class Game {
         }
       }
     }
-    for (let i = 0; i < times; i++) this.fire(p, 'landfall');
+    // Ancient Greenwarden: a land entering makes those abilities trigger an additional time.
+    const again = times > 0 && this.kindsInGame.has('triggerDoubler') ? p.battlefield.reduce((n, q) => n + q.card.effects.filter((e) => e.kind === 'triggerDoubler' && e.landfall && e.when === 'static').length, 0) : 0;
+    for (let i = 0; i < times + again; i++) this.fire(p, 'landfall');
     if (this.anyCurse) this.curseEvent(p, 'landEnters');
     return perm;
   }
@@ -5235,6 +5355,23 @@ export class Game {
         return Math.max(0, q ? this.toughness(q) : about?.card.toughness ?? 0);
       }
       case 'srcPower': return Math.max(0, src ? this.power(src) : this.resolvingCard?.power ?? 0);
+      case 'instantSorceryCast': return this.players[this.activeSeat].instantSorceryThisTurn ?? 0;
+      case 'equippedCreatures': return mine().filter((q) => this.attachments(q).some((a) => !isAura(a.card))).length;
+      case 'ownedAway': return this.opponents(p).reduce((n, o) => n + o.battlefield.filter((q) => q.owner === p.seat).length, 0);
+      case 'otherCardTypes': return new Set(p.battlefield.filter((q) => q !== src && !q.emblem && !q.landInfo && !q.card.isLand).flatMap((q) => cardTypes(q.card))).size;
+      case 'spellMv': {
+        const subject = this.resolving?.subject;
+        const spell = subject !== undefined ? this.stack.find((s) => s.id === subject) : undefined;
+        return spell?.card.cmc ?? this.resolving?.about?.card.cmc ?? x;
+      }
+      case 'charge': return src?.charge ?? 0;
+      case 'noncombatDealt': return p.noncombatDealt?.turn === this.turnNumber ? p.noncombatDealt.n : 0;
+      case 'otherAttackers': return p.battlefield.filter((q) => q.attacking !== null && q !== src).length;
+      case 'deserts': return this.desertCount(p);
+      case 'milledLands': return (this.lastMilled ?? []).filter((c) => c.isLand).length;
+      case 'srcCounters': return Math.max(0, src?.counters ?? 0);
+      case 'equipment': return p.battlefield.filter((q) => !q.card.isCreature && q.card.effects.some((f) => f.kind === 'equip' && !f.aura)).length;
+      case 'auras': return p.battlefield.filter((q) => isAura(q.card)).length;
       case 'graveyardSpells': return p.graveyard.filter((c) => !c.isCreature && !c.isLand).length;
       case 'sacrificed':
       case 'sacrificedMv':
@@ -5366,6 +5503,7 @@ export class Game {
     p.phased = undefined;
     p.battlefield.push(...back);
     this.say(`${back.map((q) => q.card.name).join(', ')} phase${back.length === 1 ? 's' : ''} in.`);
+    this.phasedIn(p, back);
   }
 
   /** Once-each-turn alternative costs (Tlincalli Hunter, Darksteel Monolith, Demon of Fate's Design): which one `card` may use now, from `zone`. */
@@ -5486,6 +5624,713 @@ export class Game {
     });
     if (left > 0 && firstAt !== -1) shares[firstAt] += left;
     return shares;
+  }
+
+  // -------------------------------------------------------------------------
+  // The December 2026 decks (cardRulesDecks.ts, typesDecks.ts): hostile Auras, Deserts, giving permanents
+  // away, exchanges, graveyard casting, draw replacements and the Equipment deck's attack triggers.
+  // -------------------------------------------------------------------------
+
+  /** Stab Wound, Morgul-Knife Wound: at the upkeep of the enchanted creature's controller. */
+  private hostUpkeeps(p: PlayerState) {
+    for (const a of this.allPerms()) {
+      if (a.attachedTo === null) continue;
+      const host = this.findPerm(a.attachedTo);
+      if (!host || host.seat !== p.seat) continue;
+      for (const e of a.card.effects) {
+        if (e.kind !== 'hostUpkeep') continue;
+        if (e.what === 'loseLife') {
+          const lost = this.loseLife(p, e.n, this.players[a.seat], 'noncombat');
+          this.say(`${a.card.name}: ${p.name} loses ${lost} life (life ${p.life}).`);
+        } else if (p.life > e.n + 5 && this.worth(host) >= 3) {
+          p.life -= e.n;
+          this.say(`${p.name} pays ${e.n} life to keep ${host.card.name} (${a.card.name}).`);
+        } else {
+          this.say(`${host.card.name} is exiled (${a.card.name}).`);
+          this.removePerm(host, 'exile');
+        }
+      }
+    }
+  }
+
+  /** Pariah, Gideon's Sacrifice: the creature that takes the damage dealt to `p` (or to `p`'s permanents, for Gideon's Sacrifice). */
+  private pariahFor(p: PlayerState, toPerm: Perm | null): Perm | null {
+    if (p.pariahTurn && p.pariahTurn.turn === this.turnNumber) {
+      const host = this.findPerm(p.pariahTurn.id);
+      if (host && host.seat === p.seat && host !== toPerm) return host;
+    }
+    if (toPerm || !this.kindsInGame.has('pariah')) return null;
+    for (const a of p.battlefield) {
+      if (a.attachedTo === null || !a.card.effects.some((e) => e.kind === 'pariah' && e.when === 'static')) continue;
+      const host = this.findPerm(a.attachedTo);
+      if (host) return host;
+    }
+    return null;
+  }
+
+  /** Hooks on damage as it is dealt: Pariah's redirection, Khârn changing sides, Cecil's life loss, "noncombat damage to an opponent" triggers. */
+  private damageDealtHooks(from: PlayerState | null, srcPerm: Perm | null, to: PlayerState | Perm, asked: number, dealt: number, combat: boolean): number {
+    const toPlayer = 'battlefield' in to;
+    const victim = toPlayer ? (to as PlayerState) : this.players[(to as Perm).seat];
+    // Khârn the Betrayer: the damage is prevented (a damageMod on the card) and an opponent of its controller's choice takes it.
+    if (!toPlayer && asked > 0 && this.kindsInGame.has('betrayer') && (to as Perm).card.effects.some((e) => e.kind === 'betrayer')) {
+      const perm = to as Perm;
+      if (!this.pending.some((t) => t.sourceId === perm.id && t.effects.some((e) => e.kind === 'donate'))) this.trigger(victim, perm.card, perm.id, [{ kind: 'donate', what: 'self', when: 'resolve' }]);
+    }
+    if (dealt <= 0) return dealt;
+    // Comeuppance: damage from sources its caster doesn't control is prevented and dealt back.
+    if (toPlayer && victim.comeuppance?.turn === this.turnNumber && from && from !== victim && !this.redirecting) {
+      this.say(`${victim.comeuppance.card.name} prevents ${dealt} damage to ${victim.name}.`);
+      if (srcPerm?.card.isCreature && this.findPerm(srcPerm.id)) {
+        this.markDamage(srcPerm, dealt);
+        this.say(`${victim.comeuppance.card.name} deals ${dealt} damage to ${srcPerm.card.name}.`);
+      } else {
+        this.redirecting = true;
+        const back = this.loseLife(from, dealt, victim, 'noncombat');
+        this.redirecting = false;
+        this.say(`${victim.comeuppance.card.name} deals ${back} damage to ${from.name} (life ${from.life}).`);
+      }
+      return 0;
+    }
+    const host = this.pariahFor(victim, toPlayer ? null : (to as Perm));
+    if (host) {
+      this.markDamage(host, dealt);
+      this.say(`${dealt} damage to ${toPlayer ? victim.name : (to as Perm).card.name} is dealt to ${host.card.name} instead.`);
+      return 0;
+    }
+    // Cecil, Dark Knight: its controller loses that much life, then it may transform.
+    if (srcPerm && this.kindsInGame.has('darkness') && srcPerm.card.effects.some((e) => e.kind === 'darkness') && this.findPerm(srcPerm.id)) {
+      this.trigger(this.players[srcPerm.seat], srcPerm.card, srcPerm.id, [{ kind: 'darkness', when: 'resolve' }], dealt);
+    }
+    if (toPlayer && !combat && from && from !== victim) {
+      from.noncombatDealt = { turn: this.turnNumber, n: (from.noncombatDealt?.turn === this.turnNumber ? from.noncombatDealt.n : 0) + dealt };
+      if (this.kindsInGame.has('when:noncombatDamage')) this.fire(from, 'noncombatDamage', dealt, victim.seat);
+    }
+    return dealt;
+  }
+
+  /** A permanent changed controllers: Zidane's Treasure, Khârn's cards. */
+  private controlChanged(perm: Perm, from: PlayerState, to: PlayerState) {
+    for (const e of perm.card.effects) {
+      if (e.kind === 'lostControlDraw' && from.alive) {
+        this.say(`${from.name} lost control of ${perm.card.name} and draws ${e.n} cards.`);
+        this.draw(from, e.n);
+      }
+    }
+    if (this.kindsInGame.has('givenTreasure') && from.alive && to !== from) {
+      for (const q of from.battlefield) for (const e of q.card.effects) {
+        if (e.kind !== 'givenTreasure') continue;
+        from.treasures++;
+        this.say(`${from.name} creates a Treasure (${q.card.name}).`);
+      }
+    }
+  }
+
+  /** Is this land card a Desert for `p` (Dune Chanter makes every land of theirs one)? */
+  private isDesert(p: PlayerState, card: SimCard): boolean {
+    if (!card.isLand) return false;
+    return /\bDesert\b/.test(card.typeLine) || (this.kindsInGame.has('allDeserts') && this.statics(p, 'allDeserts') > 0);
+  }
+
+  desertCount(p: PlayerState): number {
+    return p.battlefield.filter((q) => (q.landInfo || q.card.isLand) && this.isDesert(p, q.card)).length;
+  }
+
+  /** Desert Warfare: a Desert card went to `p`'s graveyard from their hand or library, or was sacrificed. */
+  private desertBuried(p: PlayerState, card: SimCard) {
+    if (!this.kindsInGame.has('desertReturn') || !this.isDesert(p, card) || this.statics(p, 'desertReturn') === 0) return;
+    (p.desertsDue ??= []).push(card);
+  }
+
+  /** Desert Warfare, at its controller's end step: the Deserts noted since the last one come back. */
+  private desertsReturn(p: PlayerState) {
+    const due = p.desertsDue;
+    p.desertsDue = undefined;
+    if (!due?.length || this.statics(p, 'desertReturn') === 0) return;
+    const back: string[] = [];
+    for (const card of due) {
+      const i = p.graveyard.indexOf(card);
+      if (i === -1 || !card.land) continue;
+      p.graveyard.splice(i, 1);
+      this.putLand(p, card, card.land);
+      back.push(card.name);
+    }
+    if (back.length) this.say(`Desert Warfare returns ${back.join(', ')} to the battlefield.`);
+  }
+
+  /** Hedge Shredder: land cards `p` just milled go onto the battlefield tapped. */
+  private milledLands(p: PlayerState, milled: SimCard[]) {
+    if (this.statics(p, 'millLands') === 0) {
+      for (const c of milled) this.desertBuried(p, c);
+      return;
+    }
+    const back: string[] = [];
+    for (const card of milled) {
+      const i = p.graveyard.indexOf(card);
+      if (!card.isLand || !card.land || i === -1) continue;
+      p.graveyard.splice(i, 1);
+      this.putLand(p, card, card.land, true);
+      back.push(card.name);
+    }
+    if (back.length) this.say(`Hedge Shredder puts ${back.join(', ')} onto the battlefield tapped.`);
+  }
+
+  /** The permanents `p` would rather someone else had: what they hurt their controller with. */
+  burden(perm: Perm): number {
+    let n = 0;
+    for (const e of perm.card.effects) {
+      if (e.kind === 'castLock' && e.who === 'you') n += 6;
+      else if (e.kind === 'noLands' || e.kind === 'loseAtLife') n += 8;
+      else if (e.kind === 'spellLimit' && e.who === 'you') n += 4;
+      else if (e.kind === 'discardHand' && e.when === 'upkeep') n += 5;
+      else if (e.kind === 'loseLife' && e.when === 'upkeep' && !e.whose) n += 3 + (e.amountFrom === 'charge' ? perm.charge ?? 0 : 0);
+      else if (e.kind === 'lifeBecomes') n += 5;
+      else if (e.kind === 'loseLife' && (e.when === 'creatureDies' || e.when === 'permDies')) n += 1;
+      else if (e.kind === 'oppTokens') n += 2;
+      else if (e.kind === 'damageMod' && e.op === 'times' && e.to === 'you') n += 5;
+      else if (e.kind === 'wipe' && e.ownOthers) n += 4;
+      else if (e.kind === 'lostControlDraw') n += 3;
+      else if (e.kind === 'donate' && e.what === 'self' && e.when === 'activated') n += 2;
+    }
+    return n;
+  }
+
+  /** What `p` gives away first: a burden, then the least valuable thing that fits. */
+  private donateChoices(p: PlayerState, what: 'permanent' | 'creature' | 'artifactCreatureLand', src: Perm | null): Perm[] {
+    return p.battlefield.filter((q) => !q.emblem && q !== src && (what === 'permanent' || (what === 'creature' ? q.card.isCreature : q.card.isCreature || q.card.isArtifact || !!q.landInfo || q.card.isLand)) && this.canTarget(p, q));
+  }
+
+  /** The opponent `p` hands a permanent to: for a burden, the one it hurts most (the strongest); otherwise the weakest. */
+  private *donateTo(p: PlayerState, perm: Perm, to?: 'right' | 'attacker'): Flow<PlayerState | null> {
+    const opps = this.opponents(p);
+    if (!opps.length) return null;
+    if (to === 'right') {
+      // The player to your right is the one before you in turn order.
+      const n = this.players.length;
+      for (let i = 1; i < n; i++) {
+        const q = this.players[(p.seat - i + n) % n];
+        if (q.alive) return q;
+      }
+      return null;
+    }
+    if (to === 'attacker') {
+      const seat = this.resolving?.aboutSeat;
+      const q = seat !== undefined ? this.players[seat] : null;
+      return q?.alive && q !== p ? q : null;
+    }
+    const bad = this.burden(perm) > 0;
+    const pick = opps.length === 1 ? [0] : yield* this.choose(p, 'donate', `Which opponent gains control of ${perm.card.name}?`, opps.map((o) => ({ label: o.name, value: bad ? o.life + this.landCount(o) : -o.life })), 1, 1);
+    return opps[pick[0] ?? 0] ?? null;
+  }
+
+  /** Exchange control of two permanents (rule 701.12): nothing happens unless both are still there. */
+  private exchangeControl(a: Perm, b: Perm) {
+    const pa = this.players[a.seat];
+    const pb = this.players[b.seat];
+    if (pa === pb || !pa.battlefield.includes(a) || !pb.battlefield.includes(b)) return;
+    this.takeControl(a, pb);
+    this.takeControl(b, pa);
+  }
+
+  /** The cards a graveyard-casting grant covers (Past in Flames, Lier, Underworld Breach, Wrenn and Six's emblem), and what it asks for. */
+  graveyardGrant(p: PlayerState, card: SimCard): { escape?: number; retrace?: boolean } | null {
+    if (card.isLand) return null;
+    const spell = card.isInstant || card.isSorcery;
+    const t = p.graveyardCastTurn;
+    if (t && t.turn === this.turnNumber && (t.what === 'nonland' || spell)) return {};
+    if (!this.kindsInGame.has('graveyardCast')) return null;
+    let best: { escape?: number; retrace?: boolean } | null = null;
+    for (const q of p.battlefield) for (const e of q.card.effects) {
+      if (e.kind !== 'graveyardCast' || e.when !== 'static' || (e.what === 'instantSorcery' && !spell)) continue;
+      if (e.escape && p.graveyard.length - 1 < e.escape) continue;
+      if (e.retrace && !p.hand.some((c) => c.isLand)) continue;
+      const found = { ...(e.escape ? { escape: e.escape } : {}), ...(e.retrace ? { retrace: true } : {}) };
+      if (!best || (!e.escape && !e.retrace)) best = found;
+    }
+    return best;
+  }
+
+  /** Eruth and Abundance: `p`'s draw is replaced. Returns true when it was. */
+  private drawReplaced(p: PlayerState): boolean {
+    for (const q of p.battlefield) for (const e of q.card.effects) {
+      if (e.kind !== 'drawReplace' || e.when !== 'static') continue;
+      if (e.what === 'exileTwo') {
+        const cards = p.library.splice(0, 2);
+        if (!cards.length) return false;
+        p.exile.push(...cards);
+        for (const c of cards) this.grantPlay(p, c, p, { until: 'turn', source: q.card.name });
+        this.say(`${q.card.name}: ${p.name} exiles ${cards.map((c) => c.name).join(', ')} instead of drawing, and may play ${cards.length > 1 ? 'them' : 'it'} this turn.`);
+        return true;
+      }
+      // Abundance: choose land or nonland, reveal until one; it goes to hand, the rest on the bottom.
+      const lands = p.hand.filter((c) => c.isLand).length;
+      const wantLand = lands === 0 && this.landCount(p) < 6 || (this.landCount(p) < 4 && lands < 2);
+      const at = p.library.findIndex((c) => c.isLand === wantLand);
+      if (at === -1) return false;
+      const revealed = p.library.splice(0, at + 1);
+      const found = revealed.pop()!;
+      p.hand.push(found);
+      p.library.push(...revealed);
+      this.say(`${q.card.name}: ${p.name} digs for a ${wantLand ? 'land' : 'nonland'} card instead of drawing${revealed.length ? ` (${revealed.length} card${revealed.length > 1 ? 's' : ''} to the bottom)` : ''}.`);
+      return true;
+    }
+    return false;
+  }
+
+  /** King of the Oathbreakers: permanents of `p` phased in. */
+  private phasedIn(p: PlayerState, back: Perm[]) {
+    if (!this.kindsInGame.has('phaseInToken')) return;
+    for (const q of p.battlefield) for (const e of q.card.effects) {
+      if (e.kind !== 'phaseInToken') continue;
+      const n = back.filter((b) => b === q || (b.card.isCreature && this.isType(b, e.subtype))).length;
+      for (let i = 0; i < n; i++) {
+        const token = this.makePerm(p, tokenCard(1, 1, ['flying'], ['spirit']), true);
+        token.tapped = true;
+        p.battlefield.push(token);
+        this.creatureEntered(p, token);
+      }
+      if (n) this.say(`${q.card.name}: ${p.name} makes ${n} tapped 1/1 Spirit${n > 1 ? 's' : ''} with flying.`);
+    }
+  }
+
+  /** "This creature gets +2/+0 as long as ..." (Frilled Cave-Wurm, Barret Wallace). */
+  private boostIf(perm: Perm): { p: number; t: number } {
+    let p = 0;
+    let t = 0;
+    const owner = this.players[perm.seat];
+    for (const e of perm.card.effects) {
+      if (e.kind !== 'boostIf' || e.when !== 'static' || (e.cond && !this.condHolds(owner, perm, e.cond))) continue;
+      const times = e.amountFrom ? this.amountOf(owner, e.amountFrom, perm, 0) : 1;
+      p += e.p * times;
+      t += e.t * times;
+    }
+    return { p, t };
+  }
+
+  /** Is the permanent modified (rule 700.9): a counter on it, Equipment on it, or an Aura its controller controls on it? */
+  private modified(perm: Perm): boolean {
+    if (perm.counters !== 0 || (perm.kwCounters?.length ?? 0) > 0) return true;
+    return this.attachments(perm).some((a) => !isAura(a.card) || a.seat === perm.seat);
+  }
+
+  private *resolveDeck(p: PlayerState, e: Effect, src: Perm | null, x: number, target: Target | null, card?: SimCard): Flow<void> {
+    const aimed = target?.kind === 'perm' ? this.findPerm(target.id) : null;
+    const source = card?.name ?? src?.card.name ?? 'it';
+    switch (e.kind) {
+      case 'exileAttached': {
+        const host = src && src.attachedTo !== null ? this.findPerm(src.attachedTo) : null;
+        if (!host) break;
+        this.say(`${host.card.name} is exiled (${source}).`);
+        this.removePerm(host, 'exile');
+        break;
+      }
+      case 'pariah': {
+        // Gideon's Sacrifice: the creature of yours that can best take it.
+        const mine = p.battlefield.filter((q) => q.card.isCreature || q.card.isPlaneswalker);
+        if (!mine.length) break;
+        const pick = mine.length === 1 ? [0] : yield* this.choose(p, 'donate', `${source}: which permanent takes the damage this turn?`, mine.map((q) => ({ label: q.card.name, card: q.card, permId: q.id, value: (this.hasKw(q, 'indestructible') ? 100 : 0) + this.toughness(q) - this.worth(q) })), 1, 1);
+        const host = mine[pick[0] ?? 0];
+        p.pariahTurn = { turn: this.turnNumber, id: host.id };
+        this.say(`All damage to ${p.name} and their permanents this turn is dealt to ${host.card.name} instead.`);
+        break;
+      }
+      case 'landFromHand': {
+        const lands = p.hand.filter((c) => c.isLand && c.land);
+        if (!lands.length || this.statics(p, 'noLands') > 0 && false) break;
+        const pick = lands.length === 1 ? [0] : yield* this.choose(p, 'landFromHand', `${source}: put which land onto the battlefield?`, lands.map((c) => ({ label: c.name, card: c })), 1, 1);
+        const land = lands[pick[0] ?? 0];
+        p.hand.splice(p.hand.indexOf(land), 1);
+        this.putLand(p, land, land.land!);
+        this.say(`${p.name} puts ${land.name} onto the battlefield (${source}).`);
+        break;
+      }
+      case 'powerstone': {
+        const n = Math.min(e.n === -1 ? x : e.n, Math.max(0, BOARD_CAP - p.battlefield.length));
+        for (let i = 0; i < n; i++) {
+          const token = this.makePerm(p, powerstoneCard(), true);
+          if (e.tapped) token.tapped = true;
+          token.sick = false;
+          p.battlefield.push(token);
+          this.artifactEntered(p, token);
+        }
+        if (n) {
+          this.kindsInGame.add('mana');
+          this.say(`${p.name} creates ${n === 1 ? 'a' : n} ${e.tapped ? 'tapped ' : ''}Powerstone token${n > 1 ? 's' : ''}.`);
+        }
+        break;
+      }
+      case 'wipeRamp': {
+        const hit: Perm[] = [];
+        const losers = new Set<number>();
+        for (const q of this.alivePlayers()) for (const perm of q.battlefield) {
+          if (perm.emblem || !(perm.card.isArtifact || perm.card.isEnchantment) || this.hasKw(perm, 'indestructible')) continue;
+          hit.push(perm);
+          losers.add(q.seat);
+        }
+        this.say(`${source} destroys all artifacts and enchantments (${hit.length}).`);
+        if (hit.length) this.removePerms(hit, 'graveyard');
+        let found = 0;
+        for (let i = 0; i < losers.size; i++) {
+          const at = p.library.findIndex((c) => c.isLand && !!c.land && (c.isBasic || this.isDesert(p, c)));
+          if (at === -1) break;
+          const land = p.library.splice(at, 1)[0];
+          this.putLand(p, land, land.land!, true);
+          found++;
+        }
+        if (losers.size) {
+          this.rng.shuffle(p.library);
+          this.say(`${p.name} puts ${found} land${found === 1 ? '' : 's'} onto the battlefield tapped.`);
+        }
+        break;
+      }
+      case 'landCreature': {
+        const lands = p.battlefield.filter((q) => q.landInfo && !q.card.isCreature && !q.unlocked);
+        if (!lands.length) break;
+        // A tapped land, or the one whose mana matters least.
+        const land = lands.find((q) => q.tapped && q.card.isBasic) ?? lands.find((q) => q.card.isBasic) ?? lands[0];
+        const base = land.card;
+        land.unlocked = base;
+        land.lockedBy = -1;
+        land.card = { ...base, isCreature: true, power: 0, toughness: 0, keywords: [...base.keywords, 'haste'], scales: { by: 'lands', toughness: true } as SimCard['scales'], notes: [...base.notes, 'A creature with haste, power and toughness equal to your lands'] };
+        this.anyLocked = true;
+        this.say(`${base.name} becomes a creature with haste (${this.power(land)}/${this.toughness(land)}).`);
+        break;
+      }
+      case 'valakutEnd': {
+        if (!src) break;
+        const mine = (p.mayPlay ?? []).filter((m) => m.source === src.card.name && m.until === 'exiled' && this.players[m.owner].exile.includes(m.card));
+        if (!mine.length) break;
+        for (const m of mine) {
+          const owner = this.players[m.owner];
+          owner.exile.splice(owner.exile.indexOf(m.card), 1);
+          this.toGraveyard(owner, m.card, false);
+        }
+        p.mayPlay = (p.mayPlay ?? []).filter((m) => !mine.includes(m));
+        this.say(`${source}: ${mine.length} exiled card${mine.length > 1 ? 's go' : ' goes'} to the graveyard.`);
+        for (const o of this.opponents(p)) {
+          const dealt = this.loseLife(o, this.damageAfter(p, src.card, src, o, mine.length, false), p, 'noncombat');
+          this.say(`${source} deals ${dealt} damage to ${o.name} (life ${o.life}).`);
+        }
+        break;
+      }
+      case 'donate': {
+        let perm: Perm | null = e.what === 'self' ? src : aimed;
+        if (e.what !== 'self' && !perm) {
+          const options = this.donateChoices(p, e.what, null);
+          perm = options.sort((a, b) => this.burden(b) - this.burden(a) || this.worth(a) - this.worth(b))[0] ?? null;
+        }
+        if (!perm || perm.seat !== p.seat || !p.battlefield.includes(perm)) break;
+        const to = yield* this.donateTo(p, perm, e.to);
+        if (!to) break;
+        if (e.charge) perm.charge = (perm.charge ?? 0) + e.charge;
+        this.takeControl(perm, to);
+        if (e.to === 'attacker') perm.tapped = false;
+        break;
+      }
+      case 'exchange': {
+        const mine = e.mine === 'self' ? src : null;
+        const theirs = aimed;
+        if (!theirs || theirs.seat === p.seat) break;
+        let give = mine;
+        if (!give) {
+          const types = (c: SimCard) => permanentTypes(c);
+          const options = p.battlefield.filter((q) => !q.emblem && q !== src
+            && (e.mine === 'land' ? !!q.landInfo : e.mine === 'nonland' ? !q.landInfo && !q.card.isLand : true)
+            && (!e.sameType || types(q.card).some((t) => types(theirs.card).includes(t))));
+          give = options.sort((a, b) => this.burden(b) - this.burden(a) || this.worth(a) - this.worth(b))[0] ?? null;
+        }
+        if (!give || give.seat !== p.seat || !p.battlefield.includes(give)) break;
+        this.say(`${p.name} exchanges control of ${give.card.name} and ${theirs.card.name}.`);
+        this.exchangeControl(give, theirs);
+        break;
+      }
+      case 'swapForSpell': {
+        const item = this.resolving?.subject !== undefined ? this.stack.find((s) => s.id === this.resolving!.subject) : undefined;
+        if (!src || !item || item.kind !== 'spell' || item.controller === p.seat || !p.battlefield.includes(src)) break;
+        const caster = this.players[item.controller];
+        // Only for a spell worth more than the creature.
+        if (item.card.cmc < 4 || item.card.value < src.card.value) break;
+        this.say(`${p.name} exchanges control of ${src.card.name} and ${item.label}.`);
+        if (item.owner === undefined) item.owner = caster.seat;
+        item.controller = p.seat;
+        // New targets: its harmful effects now point at its old controller's side where they can.
+        for (let i = 0; i < item.effects.length; i++) {
+          const old = item.targets[i];
+          if (!old) continue;
+          const all = this.targetCandidates(p, item.effects[i], null) ?? [];
+          if (!all.length) continue;
+          const pick = yield* ask<Target | null>({ kind: 'target', seat: p.seat, prompt: `${item.label}: choose a new target.`, card: item.card, effect: item.effects[i], candidates: all, cancellable: false });
+          if (pick && all.some((c) => sameTarget(c, pick))) item.targets[i] = pick;
+        }
+        this.takeControl(src, caster);
+        break;
+      }
+      case 'auction': {
+        const pile: { card: SimCard; owner: number; commander: boolean }[] = [];
+        const gone: Perm[] = [];
+        for (const q of this.alivePlayers()) for (const perm of q.battlefield) {
+          if (perm.token || perm.emblem) continue;
+          gone.push(perm);
+          pile.push({ card: realCard(perm), owner: perm.owner ?? perm.seat, commander: perm.isCommander });
+        }
+        this.say(`${source} exiles all nontoken permanents (${gone.length}).`);
+        this.removePerms(gone, 'exile');
+        // Only the cards that really are in exile (a commander may have gone to the command zone).
+        const left = pile.filter((c) => this.players[c.owner].exile.includes(c.card));
+        const order = this.inTurnOrder(p).filter((q) => q.alive);
+        const taken = new Map<number, number>();
+        const want = (q: PlayerState, c: { card: SimCard; owner: number }) => c.card.value + (c.card.isLand ? (this.landCount(q) < 5 ? 3 : 1.5) : 0) + (c.owner === q.seat && q.deck.commanders.includes(c.card) ? 4 : 0);
+        for (let turn = 0; left.length && order.length; turn++) {
+          const q = order[turn % order.length];
+          left.sort((a, b) => want(q, b) - want(q, a));
+          const c = left.shift()!;
+          const owner = this.players[c.owner];
+          owner.exile.splice(owner.exile.indexOf(c.card), 1);
+          if (isAura(c.card) || c.card.curse) {
+            // An Aura with nothing chosen for it goes to its owner's graveyard (rule 303.4g).
+            this.toGraveyard(owner, c.card, false);
+            continue;
+          }
+          const perm = c.card.isLand && c.card.land ? this.putLand(q, c.card, c.card.land, true) : this.put(q.seat, c.card, { tapped: true, sick: true, commander: c.commander });
+          if (owner !== q) perm.owner = owner.seat;
+          taken.set(q.seat, (taken.get(q.seat) ?? 0) + 1);
+        }
+        this.say(`${source}: ${order.map((q) => `${q.name} takes ${taken.get(q.seat) ?? 0}`).join(', ')}.`);
+        break;
+      }
+      case 'discardHand': {
+        if (!p.hand.length) break;
+        const gone = [...p.hand];
+        p.hand.length = 0;
+        for (const c of gone) this.discarded(p, c);
+        this.say(`${p.name} discards their hand (${gone.length} card${gone.length > 1 ? 's' : ''}).`);
+        if (this.kindsInGame.has('when:opponentDiscard')) for (let i = 0; i < gone.length; i++) this.fireOpponents(p, 'opponentDiscard', 1);
+        break;
+      }
+      case 'graveyardCast': {
+        p.graveyardCastTurn = { turn: this.turnNumber, what: e.what };
+        this.say(`${p.name} may cast ${e.what === 'nonland' ? 'cards' : 'instant and sorcery cards'} from their graveyard this turn (${source}).`);
+        break;
+      }
+      case 'comeuppance':
+        p.comeuppance = { turn: this.turnNumber, card: card ?? src?.card ?? p.deck.commanders[0] };
+        this.say(`Damage from sources ${p.name} doesn't control is prevented this turn and dealt back (${source}).`);
+        break;
+      case 'nextUncounterable':
+        p.nextUncounterable = this.turnNumber;
+        break;
+      case 'exileDiscarded': {
+        const about = this.resolving?.about;
+        if (!about || !p.graveyard.includes(about.card)) break;
+        // Kept in the graveyard when that is where the deck wants it and it can't be played now.
+        if (!e.keep && about.card.isLand && p.landsPlayed >= 1 + this.statics(p, 'extraLand')) break;
+        p.graveyard.splice(p.graveyard.indexOf(about.card), 1);
+        p.exile.push(about.card);
+        if (e.keep && src) {
+          const pile = this.exiledWith.get(src.id) ?? [];
+          pile.push({ card: about.card, owner: p.seat });
+          this.exiledWith.set(src.id, pile);
+          this.say(`${p.name} exiles ${about.card.name} with ${source}.`);
+        } else {
+          this.grantPlay(p, about.card, p, { until: 'turn', source });
+          this.say(`${p.name} exiles ${about.card.name} and may play it this turn (${source}).`);
+        }
+        break;
+      }
+      case 'converterCash': {
+        if (!src) break;
+        const pile = (this.exiledWith.get(src.id) ?? []).filter((r) => this.players[r.owner].exile.includes(r.card));
+        const r = pile.shift();
+        this.exiledWith.set(src.id, pile);
+        if (!r) break;
+        const owner = this.players[r.owner];
+        owner.exile.splice(owner.exile.indexOf(r.card), 1);
+        this.toGraveyard(owner, r.card, false);
+        if (r.card.isLand) {
+          p.treasures++;
+          this.say(`${source}: ${r.card.name} goes to the graveyard and ${p.name} creates a Treasure.`);
+        } else {
+          const token = this.makePerm(p, tokenCard(2, 2, [], ['rogue']), true);
+          p.battlefield.push(token);
+          this.creatureEntered(p, token);
+          this.say(`${source}: ${r.card.name} goes to the graveyard and ${p.name} creates a 2/2 Rogue.`);
+        }
+        break;
+      }
+      case 'tripleTriad': {
+        const exiled: { card: SimCard; owner: PlayerState }[] = [];
+        for (const q of this.inTurnOrder(p)) {
+          if (!q.alive) continue;
+          const c = q.library.shift();
+          if (!c) continue;
+          q.exile.push(c);
+          exiled.push({ card: c, owner: q });
+        }
+        const own = exiled.find((r) => r.owner === p);
+        if (!exiled.length) break;
+        this.say(`${source}: each player exiles their top card (${exiled.map((r) => `${r.owner.name}: ${r.card.name}`).join(', ')}).`);
+        if (!own) break;
+        this.grantPlay(p, own.card, p, { until: 'turn', free: true, source });
+        for (const r of exiled) if (r !== own && r.card.cmc < own.card.cmc) this.grantPlay(p, r.card, r.owner, { until: 'turn', free: true, source });
+        break;
+      }
+      case 'attachEquipment': {
+        // Raubahn: the best loose (or worst-placed) Equipment onto the best attacker.
+        const attackers = p.battlefield.filter((q) => q.attacking !== null && q.card.isCreature);
+        const gear = p.battlefield.filter((q) => !q.card.isCreature && q.card.effects.some((f) => f.kind === 'equip' && !f.aura));
+        if (!attackers.length || !gear.length) break;
+        const host = attackers.reduce((a, b) => (this.power(b) + (this.hasKw(b, 'double strike') ? 5 : 0) + (b.isCommander ? 2 : 0) > this.power(a) + (this.hasKw(a, 'double strike') ? 5 : 0) + (a.isCommander ? 2 : 0) ? b : a));
+        const loose = gear.filter((q) => q.attachedTo !== host.id).sort((a, b) => (a.attachedTo === null ? 0 : 1) - (b.attachedTo === null ? 0 : 1) || b.card.value - a.card.value)[0];
+        if (!loose) break;
+        const from = loose.attachedTo !== null ? this.findPerm(loose.attachedTo) : null;
+        if (from && from.attacking !== null && this.power(from) >= this.power(host)) break;
+        loose.attachedTo = host.id;
+        this.anyAttached = true;
+        this.say(`${source} attaches ${loose.card.name} to ${host.card.name}.`);
+        break;
+      }
+      case 'darkness': {
+        if (!src) break;
+        const owner = this.players[src.seat];
+        const lost = this.loseLife(owner, x, null, 'noncombat');
+        this.say(`${source}: ${owner.name} loses ${lost} life (life ${owner.life}).`);
+        if (owner.life <= STARTING_LIFE / 2 && src.card.back && owner.battlefield.includes(src)) {
+          src.tapped = false;
+          yield* this.resolveEffect(owner, { kind: 'transform', when: 'resolve' } as Effect, src, 0, null, src.card);
+        }
+        break;
+      }
+      case 'winota': {
+        const top = p.library.splice(0, 6);
+        if (!top.length) break;
+        const humans = top.filter((c) => c.isCreature && hasSubtype(c, 'human')).sort((a, b) => b.value - a.value);
+        const found = this.boardFull(p) ? undefined : humans[0];
+        const rest = top.filter((c) => c !== found);
+        this.rng.shuffle(rest);
+        p.library.push(...rest);
+        if (!found) {
+          this.say(`${source}: no Human creature card in the top ${top.length}.`);
+          break;
+        }
+        const perm = this.put(p.seat, found, { tapped: true, sick: true });
+        const defenders = this.attackers().filter((a) => a.seat === p.seat);
+        const subject = this.resolving?.subject !== undefined ? this.findPerm(this.resolving.subject) : null;
+        const seat = subject?.attacking ?? defenders[0]?.attacking ?? null;
+        if (seat !== null && this.players[seat].alive) {
+          perm.attacking = seat;
+          perm.attackedTurn = this.turnNumber;
+        }
+        perm.tempKw.push('indestructible');
+        this.say(`${source} puts ${found.name} onto the battlefield tapped and attacking, indestructible this turn.`);
+        this.creatureEntered(p, perm);
+        break;
+      }
+      case 'phaseSubject': {
+        const perm = this.resolving?.about?.permId !== undefined ? this.findPerm(this.resolving.about.permId) : null;
+        if (!perm || perm.seat !== p.seat) break;
+        this.say(`${perm.card.name} phases out (${source}).`);
+        this.phaseOut(perm);
+        break;
+      }
+      case 'splitUp': {
+        // The mode that costs the opponents more than it costs you.
+        const score = (tapped: boolean) => this.allPerms().filter((q) => q.card.isCreature && q.tapped === tapped && !this.hasKw(q, 'indestructible')).reduce((n, q) => n + (q.seat === p.seat ? -1 : 1) * (this.worth(q) + 1), 0);
+        const options = [true, false];
+        const pick = yield* this.choose(p, 'pickAway', `${source}: destroy all tapped creatures, or all untapped creatures?`, options.map((t) => ({ label: `Destroy all ${t ? 'tapped' : 'untapped'} creatures`, value: score(t) })), 1, 1);
+        const tapped = options[pick[0] ?? 0];
+        const hit = this.allPerms().filter((q) => q.card.isCreature && q.tapped === tapped && !this.hasKw(q, 'indestructible'));
+        this.say(`${source} destroys all ${tapped ? 'tapped' : 'untapped'} creatures (${hit.length}).`);
+        const dead = hit.filter((q) => !this.regenerated(q));
+        if (dead.length) this.removePerms(dead, 'graveyard');
+        break;
+      }
+      case 'digOne': {
+        // Emergent Woodwurm: the top X cards, X its power; the best permanent card of mana value X or less.
+        const n = src ? this.power(src) : x;
+        const top = p.library.splice(0, n);
+        if (!top.length) break;
+        const found = top.filter((c) => !c.isInstant && !c.isSorcery && !isAura(c) && c.cmc <= n).sort((a, b) => b.value - a.value)[0];
+        const rest = top.filter((c) => c !== found);
+        this.rng.shuffle(rest);
+        p.library.push(...rest);
+        this.say(`${source}: ${p.name} looks at the top ${top.length} cards${found ? ` and puts ${found.name} onto the battlefield` : ''}.`);
+        if (found) {
+          if (found.isLand && found.land) this.putLand(p, found, found.land);
+          else yield* this.enter(p, found, false, 0, null);
+        }
+        break;
+      }
+      case 'fetchDesert': {
+        const at = p.library.findIndex((c) => !!c.land && this.isDesert(p, c));
+        if (at !== -1) {
+          const land = p.library.splice(at, 1)[0];
+          this.putLand(p, land, land.land!, true);
+          this.say(`${p.name} searches for ${land.name} and puts it onto the battlefield tapped (${source}).`);
+        }
+        this.rng.shuffle(p.library);
+        break;
+      }
+      case 'exileUntilLeaves': {
+        // Journey to Nowhere: the engine picks the opposing creature worth most.
+        if (!src) break;
+        const r = aimed ?? this.opponents(p).flatMap((o) => o.battlefield.filter((q) => q.card.isCreature && this.canTarget(p, q))).sort((a, b) => this.worth(b) - this.worth(a))[0];
+        if (!r) break;
+        const real = r.token ? null : realCard(r);
+        const owner = r.owner ?? r.seat;
+        this.say(`${r.card.name} is exiled until ${src.card.name} leaves the battlefield.`);
+        this.removePerm(r, 'exile');
+        if (real && this.players[owner].exile.includes(real)) {
+          const pile = this.exiledUntil.get(src.id) ?? [];
+          pile.push({ card: real, owner });
+          this.exiledUntil.set(src.id, pile);
+        }
+        if (!this.findPerm(src.id)) this.exactLeft(new Set([src.id]));
+        break;
+      }
+      case 'oppTokens': {
+        // Akroan Horse: each opponent of its controller creates a token.
+        for (const o of this.opponents(p)) {
+          if (this.boardFull(o)) continue;
+          const token = this.makePerm(o, tokenCard(e.power, e.toughness, [], e.subtypes), true);
+          o.battlefield.push(token);
+          this.creatureEntered(o, token);
+        }
+        this.say(`${source}: each opponent of ${p.name} creates a ${e.power}/${e.toughness} token.`);
+        break;
+      }
+      case 'equipmentDig': {
+        const top = p.library.splice(0, e.n);
+        if (!top.length) break;
+        const gear = top.filter((c) => !c.isCreature && c.effects.some((f) => f.kind === 'equip' && !f.aura));
+        const rest = top.filter((c) => !gear.includes(c));
+        this.rng.shuffle(rest);
+        p.library.push(...rest);
+        const made: Perm[] = [];
+        for (const c of gear) {
+          if (this.boardFull(p)) {
+            p.library.push(c);
+            continue;
+          }
+          const perm = this.put(p.seat, c, {});
+          made.push(perm);
+          this.artifactEntered(p, perm);
+          // Job select and living weapon happen as it enters.
+          const etb = c.effects.filter((f) => f.when === 'resolve');
+          if (etb.length) this.trigger(p, c, perm.id, etb);
+        }
+        this.say(`${source}: ${made.length ? `${made.map((q) => q.card.name).join(', ')} onto the battlefield` : `no Equipment in the top ${top.length}`}.`);
+        const host = p.battlefield.filter((q) => q.card.isCreature && this.isType(q, e.subtype)).sort((a, b) => this.power(b) - this.power(a))[0];
+        const best = made.filter((q) => !q.card.effects.some((f) => f.kind === 'tokens' && f.attachSource)).sort((a, b) => b.card.value - a.card.value)[0];
+        if (host && best) {
+          best.attachedTo = host.id;
+          this.anyAttached = true;
+          this.say(`${best.card.name} is attached to ${host.card.name}.`);
+        }
+        break;
+      }
+      default:
+        break;
+    }
   }
 
   private *resolveExact(p: PlayerState, e: Effect, src: Perm | null, x: number, target: Target | null, card?: SimCard): Flow<void> {
@@ -6290,6 +7135,10 @@ export class Game {
   private *resolveEffect(p: PlayerState, e: Effect, src: Perm | null, x: number, target: Target | null, card?: SimCard): Flow<void> {
     // Counts worked out as it resolves (cardRulesExact.ts).
     if (e.amountFrom) e = this.withAmount(p, e, src, x);
+    if (DECK_KINDS.has(e.kind)) {
+      yield* this.resolveDeck(p, e, src, x, target, card);
+      return;
+    }
     if (EXACT_KINDS.has(e.kind)) {
       yield* this.resolveExact(p, e, src, x, target, card);
       return;
@@ -6518,8 +7367,10 @@ export class Game {
         const hit: Perm[] = [];
         for (const q of this.alivePlayers()) {
           if (e.oneSided && q === p) continue;
+          // Cinder Giant: only your own other creatures.
+          if (e.ownOthers && q !== p) continue;
           for (const perm of q.battlefield) {
-            if (perm.card.isLand) continue;
+            if (perm.card.isLand || (e.ownOthers && perm === src)) continue;
             if (e.target === 'creatures' && !perm.card.isCreature && !(e.walkers && perm.card.isPlaneswalker)) continue;
             if (e.target === 'artifacts' && !perm.card.isArtifact) continue;
             // Midnight Banshee: nonblack creatures. Calamity of the Titans: mana value less than the revealed card's.
@@ -6643,6 +7494,10 @@ export class Game {
         let perm = e.self ? (src && this.players[src.seat].battlefield.includes(src) ? src : null) : target?.kind === 'perm' ? this.findPerm(target.id) : null;
         // Razorfield Ripper attached by reconfigure: "it" is the equipped creature.
         if (perm && e.self && !perm.card.isCreature && perm.attachedTo !== null) perm = this.findPerm(perm.attachedTo) ?? perm;
+        // "It gets +2/+2": the attacker the trigger is about (Fervent Charge, Seifer).
+        if (e.subject) perm = this.findPerm(this.resolving?.subject ?? null);
+        // Item Shopkeep: an attacking equipped creature, the one with the most power.
+        if (e.equipped) perm = p.battlefield.filter((q) => q.attacking !== null && this.attachments(q).some((a) => !isAura(a.card))).sort((a, b) => this.power(b) - this.power(a))[0] ?? null;
         if (!perm) break;
         // Witch-king of Angmar: "Tap him."
         if (e.tapSelf && src) src.tapped = true;
@@ -6673,7 +7528,7 @@ export class Game {
         break;
       }
       case 'drain': {
-        const amount = e.devotion ? this.devotion(p, e.devotion) : e.n === -1 ? Math.max(x, 1) : e.n;
+        const amount = e.devotion ? this.devotion(p, e.devotion) : e.n === -1 ? Math.max(x, 1) * (e.xTimes ?? 1) : e.n;
         let total = 0;
         // "You gain life equal to the life lost this way": only what was really lost (Teferi's Protection stops it).
         for (const o of this.opponents(p)) {
@@ -7220,7 +8075,10 @@ export class Game {
       }
       case 'suspect': {
         const perm = target?.kind === 'perm' ? this.findPerm(target.id) : null;
-        if (perm) {
+        if (perm && e.exileSuspected && perm.suspected) {
+          this.say(`${perm.card.name} (${this.players[perm.seat].name}) is suspected already and is exiled.`);
+          this.removePerm(perm, 'exile');
+        } else if (perm) {
           perm.suspected = true;
           this.say(`${perm.card.name} (${this.players[perm.seat].name}) is suspected.`);
         }
@@ -7720,7 +8578,10 @@ export class Game {
         if (!options.length) break;
         const [pick] = yield* this.choose(p, 'sacrifice', `${src?.card.name ?? 'This'}: sacrifice another permanent.`, options, 1, 1);
         const chosen = options[pick ?? 0];
-        if (chosen.permId === undefined) p.treasures--;
+        if (chosen.permId === undefined) {
+          p.treasures--;
+          if (this.kindsInGame.has('when:sacrificeTreasure')) this.fire(p, 'sacrificeTreasure');
+        }
         else {
           const perm = others.find((q) => q.id === chosen.permId);
           if (!perm) break;
@@ -8292,6 +9153,10 @@ export class Game {
     }
     p.life -= amount;
     this.lifeLostThisTurn[p.seat] += amount;
+    // Transcendence: "whenever you lose life, you gain 2 life for each 1 life you lost."
+    if (this.kindsInGame.has('lifeLossGain')) {
+      for (const q of p.battlefield) for (const e of q.card.effects) if (e.kind === 'lifeLossGain' && e.when === 'static') this.trigger(p, q.card, q.id, [{ kind: 'gainLife', n: amount * e.times, when: 'resolve' }]);
+    }
     p.lostLifeTurn = this.turnNumber;
     if (source && source !== p) {
       p.lastHitBy = source.seat;
@@ -8445,6 +9310,7 @@ export class Game {
   private powerNow(perm: Perm): number {
     if (perm.card.isCreature && this.usesToughness(perm)) return Math.max(0, this.toughness(perm));
     let p = this.baseSize(perm).p + perm.counters + perm.tempP + this.anthemBonus(perm).p + this.scaled(perm);
+    if (this.kindsInGame.has('boostIf')) p += this.boostIf(perm).p;
     for (const eq of this.attachments(perm)) for (const e of eq.card.effects) if (e.kind === 'equip') p += e.amountFrom ? this.amountOf(this.players[eq.seat], e.amountFrom, eq, 0) : e.p;
     return Math.max(0, p);
   }
@@ -8490,6 +9356,7 @@ export class Game {
 
   private toughnessNow(perm: Perm): number {
     let t = this.baseSize(perm).t + perm.counters + perm.tempT + this.anthemBonus(perm).t + (perm.card.scales?.toughness ? this.scaled(perm) : 0);
+    if (this.kindsInGame.has('boostIf')) t += this.boostIf(perm).t;
     for (const eq of this.attachments(perm)) for (const e of eq.card.effects) if (e.kind === 'equip') t += e.t;
     return t;
   }
@@ -8502,7 +9369,7 @@ export class Game {
       for (const e of perm.card.effects) {
         if (e.kind !== 'selfKeyword' || e.keyword !== kw) continue;
         const owner = this.players[perm.seat];
-        if (e.cond === 'yourTurn' ? this.activeSeat === perm.seat : owner.life <= STARTING_LIFE / 2) return true;
+        if (e.cond === 'yourTurn' ? this.activeSeat === perm.seat : e.cond === 'modified' ? this.modified(perm) : e.cond === 'desert' ? this.desertCount(owner) > 0 : owner.life <= STARTING_LIFE / 2) return true;
       }
     }
     if (!perm.card.isCreature) return false;
@@ -8526,7 +9393,13 @@ export class Game {
       for (const { perm: q, e } of this.anthemsOf(perm.seat)) if (e.keywords?.includes(kw) && this.anthemApplies(e, perm, q) && !(e.other && q === perm) && this.chargeOn(q, e) && (!e.small || perm.card.power + perm.counters <= 1 || perm.card.toughness + perm.counters <= 1)) return true;
     }
     for (const eq of this.attachments(perm)) {
-      for (const e of eq.card.effects) if (e.kind === 'equip' && e.keywords.includes(kw)) return true;
+      for (const e of eq.card.effects) {
+        if (e.kind !== 'equip') continue;
+        // Dog Umbra: "can't attack or block" only while another player controls the enchanted creature.
+        if (e.keywords.includes(kw) && !(e.whileOpposed && eq.seat === perm.seat)) return true;
+        // The Masamune: first strike only while attacking.
+        if (e.whileAttacking?.includes(kw) && perm.attacking !== null) return true;
+      }
     }
     // Kratos: "all creatures have haste", whoever controls them.
     if (this.kindsInGame.has('anthem')) {
@@ -9067,6 +9940,7 @@ export class Game {
       if (e.who === 'you' && perm.seat !== p.seat) continue;
       switch (e.rule) {
         case 'permanents': if (!card.isInstant && !card.isSorcery) return true; break;
+        case 'creatures': if (card.isCreature) return true; break;
         case 'all': return true;
         case 'yourTurn': if (this.activeSeat === perm.seat) return true; break;
         case 'sorcerySpeed': if (!this.sorcerySpeed(p)) return true; break;
@@ -9081,11 +9955,24 @@ export class Game {
     return false;
   }
 
+  /** May `p` still play a land this turn (rule 305.2)? Aggressive Mining: never. */
+  private landDropLeft(p: PlayerState): boolean {
+    if (this.kindsInGame.has('noLands') && this.statics(p, 'noLands') > 0) return false;
+    return p.landsPlayed < 1 + this.statics(p, 'extraLand');
+  }
+
+  /** Rule of Law (everyone), Moderation (its controller): `p` has cast their one spell this turn. */
+  private spellLimited(p: PlayerState): boolean {
+    if (p.spellsThisTurn < 1 || !this.kindsInGame.has('spellLimit')) return false;
+    return this.staticsOf('spellLimit').some(({ e, perm }) => (e.who === 'enchanted' ? perm.cursing === p.seat : e.who !== 'you' || perm.seat === p.seat));
+  }
+
   /** Chimil, Destiny Spinner, Cunning Nightbonder: this spell can't be countered. */
   uncounterable(s: StackItem): boolean {
     if (s.kind !== 'spell') return false;
+    if (s.noCounter) return true;
     for (const { e, perm } of this.staticsOf('uncounterable')) {
-      if (perm.seat !== s.controller) continue;
+      if (perm.seat !== s.controller && !e.everyone) continue;
       if (e.filter === 'any' || (e.filter === 'flash' && matchesFilter(s.card, 'flash')) || (e.filter === 'creatureOrEnchantment' && (s.card.isCreature || s.card.isEnchantment))) return true;
     }
     return false;
@@ -9548,6 +10435,8 @@ export class Game {
       if (p.poison >= 10) reason = p.lastHitKind === 'noncombat' ? 'noncombat' : 'combat';
       if (p.drewFromEmpty) reason = 'decked';
       if (p.lost) reason ??= 'noncombat';
+      // Transcendence: at 20 or more life, you lose.
+      if (this.kindsInGame.has('loseAtLife') && p.battlefield.some((q) => q.card.effects.some((e) => e.kind === 'loseAtLife' && e.when === 'static' && p.life >= e.min))) reason ??= 'noncombat';
       // Platinum Angel: can't lose at all. Phyrexian Unlife: doesn't lose for having 0 or less life.
       if (reason && this.kindsInGame.has('cantLose')) {
         const shield = this.lossShield(p);
@@ -9890,6 +10779,9 @@ export class Game {
       if (f.name && perm.card.name.toLowerCase() !== f.name) return false;
       if (f.minusCounters && perm.counters >= 0) return false;
       if (f.weaker && !(this.power(perm) < this.power(src))) return false;
+      if (f.flying !== undefined && this.hasKw(perm, 'flying') !== f.flying) return false;
+      if (f.overHand && this.power(perm) <= this.players[src.seat].hand.length) return false;
+      if (f.enchantedByYou && !this.attachments(perm).some((a) => a.seat === src.seat && isAura(a.card))) return false;
     }
     if (e.unlessCreatures !== undefined && this.players[src.seat].battlefield.filter((q) => q !== src && q.card.isCreature).length >= e.unlessCreatures) return false;
     if (e.extraTurns && !this.inExtraTurn) return false;
@@ -9940,7 +10832,7 @@ export class Game {
   /** Crawlspace: how many creatures can attack the player in `seat` this combat (Infinity: no limit). */
   attackLimit(seat: number): number {
     let limit = Infinity;
-    for (const { e, src } of this.combatRules()) if (e.rule === 'maxAttackers' && src.seat === seat) limit = Math.min(limit, e.n ?? 2);
+    for (const { e, src } of this.combatRules()) if (e.rule === 'maxAttackers' && !e.global && src.seat === seat) limit = Math.min(limit, e.n ?? 2);
     return limit;
   }
 
@@ -10035,7 +10927,9 @@ export class Game {
     const declared = yield* ask<AttackDeclaration[] | null>({ kind: 'attackers', seat: p.seat, candidates: candidates.map((c) => c.id), defenders, ...(goaded.length ? { goaded } : {}), ...(planeswalkers.length ? { planeswalkers } : {}) });
     const attacking: Perm[] = [];
     // Crawlspace: no more than so many creatures can attack a player each combat (rule 508.1c).
-    const room = (seat: number) => this.attackLimit(seat) - attacking.filter((a) => a.attacking === seat).length;
+    // Silent Arbiter: no more than one creature can attack each combat, whoever it attacks.
+    const everywhere = this.combatRules().reduce((n, { e }) => (e.rule === 'maxAttackers' && e.global ? Math.min(n, e.n ?? 1) : n), Infinity);
+    const room = (seat: number) => Math.min(this.attackLimit(seat) - attacking.filter((a) => a.attacking === seat).length, everywhere - attacking.length);
     const declare = (perm: Perm, seat: number, pw?: number) => {
       p.attackedTurn = this.turnNumber;
       perm.attacking = seat;
@@ -10124,20 +11018,23 @@ export class Game {
     for (let i = 0; i < times; i++) {
       for (const a of attacking) {
         const own = a.card.effects.filter((e) => e.when === 'attack' && e.scope === 'self');
-        if (own.length) this.trigger(p, a.card, a.id, own);
+        if (own.length) this.trigger(p, a.card, a.id, own, attacking.length, null, a.id);
         for (const eq of this.attachments(a)) {
           const hits = eq.card.effects.filter((e) => e.when === 'attack' && e.scope === 'self');
-          if (hits.length) this.trigger(p, eq.card, eq.id, hits);
+          if (hits.length) this.trigger(p, eq.card, eq.id, hits, attacking.length, null, a.id);
         }
       }
       for (const perm of p.battlefield) {
-        const once = perm.card.effects.filter((e) => e.when === 'attack' && e.scope === 'oneOrMore');
-        if (once.length) this.trigger(p, perm.card, perm.id, once);
+        // "Whenever you attack with four or more creatures" (Champions from Beyond).
+        const once = perm.card.effects.filter((e) => e.when === 'attack' && e.scope === 'oneOrMore' && (!e.minAttackers || attacking.length >= e.minAttackers));
+        if (once.length) this.trigger(p, perm.card, perm.id, once, attacking.length);
         const each = perm.card.effects.filter((e) => e.when === 'attack' && e.scope === 'any');
-        // "Whenever a nontoken creature you control attacks" (Mardu Ascendancy): tokens don't count.
+        // "Whenever a nontoken creature you control attacks" (Mardu Ascendancy): tokens don't count. With menace (J. Jonah Jameson),
+        // non-Human (Winota), a commander (Tome of Legends), attacking alone (Seifer): the attacker decides.
         if (each.length) for (const a of attacking) {
-          const hits = each.filter((e) => !(e.nontoken && a.token));
-          if (hits.length) this.trigger(p, perm.card, perm.id, hits);
+          const hits = each.filter((e) => !(e.nontoken && a.token) && (!e.attackerKw || this.hasKw(a, e.attackerKw)) && (!e.attackerNot || !this.isType(a, e.attackerNot))
+            && (!e.commanderOnly || a.isCommander) && (!e.alone || attacking.length === 1));
+          if (hits.length) this.trigger(p, perm.card, perm.id, hits, attacking.length, null, a.id);
         }
       }
     }
@@ -10164,10 +11061,14 @@ export class Game {
         })
         : yield* ask<BlockDeclaration[] | null>({ kind: 'blockers', seat: d.seat, attackers: incoming.map((a) => a.id), candidates: able.map((b) => b.id) });
       const byAttacker = new Map<Perm, Perm[]>();
+      // Silent Arbiter: no more than one creature can block each combat.
+      const maxBlockers = this.combatRules().reduce((n, { e }) => (e.rule === 'maxBlockers' ? Math.min(n, e.n ?? 1) : n), Infinity);
+      const blockingNow = () => this.allPerms().filter((q) => q.blocking !== null).length;
       for (const b of Array.isArray(blocks) ? blocks : []) {
         const blocker = able.find((c) => c.id === b?.blocker);
         const attacker = incoming.find((a) => a.id === b?.attacker);
         if (!blocker || !attacker || blocker.blocking !== null || !this.canBlock(blocker, attacker)) continue;
+        if (maxBlockers !== Infinity && blockingNow() >= maxBlockers) break;
         blocker.blocking = attacker.id;
         byAttacker.set(attacker, [...(byAttacker.get(attacker) ?? []), blocker]);
       }
@@ -10302,7 +11203,7 @@ export class Game {
    * comes before adding, and prevention last.
    */
   damageAfter(from: PlayerState | null, src: SimCard | null, srcPerm: Perm | null, to: PlayerState | Perm, amount: number, combat: boolean): number {
-    const dealt = this.damageAfterNow(from, src, srcPerm, to, amount, combat);
+    const dealt = this.damageDealtHooks(from, srcPerm, to, amount, this.damageAfterNow(from, src, srcPerm, to, amount, combat), combat);
     if ('seat' in to && !('card' in to)) {
       this.damageNext = { seat: to.seat, amount: dealt };
       if (!combat && dealt > 0 && srcPerm?.pairedWith !== undefined) this.soulbondDraw(srcPerm, to);
@@ -10362,7 +11263,10 @@ export class Game {
   private damageModApplies(q: Perm, e: Extract<Effect, { kind: 'damageMod' }>, from: PlayerState | null, src: SimCard | null, srcPerm: Perm | null, to: PlayerState | Perm, combat: boolean): boolean {
     const owner = this.players[q.seat];
     if (e.noncombat && combat) return false;
+    if (e.combat && !combat) return false;
     if (e.from === 'yours' && from !== owner) return false;
+    if (e.from === 'yourCreatures' && !(from === owner && srcPerm?.card.isCreature)) return false;
+    if (e.from === 'yourSpells' && !(from === owner && !srcPerm && src && (src.isInstant || src.isSorcery))) return false;
     if (e.from === 'otherYours' && (from !== owner || srcPerm === q)) return false;
     if (e.color && !(src && cardColors(src).includes(e.color))) return false;
     if (e.subtypes && !(srcPerm?.card.isCreature && e.subtypes.some((t) => hasSubtype(srcPerm.card, t)))) return false;
@@ -10379,13 +11283,14 @@ export class Game {
       case 'otherCreatures': return !toPlayer && to !== q && to.seat === q.seat && to.card.isCreature;
       case 'attackers': return !toPlayer && to.seat === q.seat && to.attacking !== null;
       case 'attached': return !toPlayer && q.attachedTo === to.id;
+      case 'yourCreatures': return !toPlayer && to.seat === q.seat && to.card.isCreature;
     }
     return false;
   }
 
   /** Damage `from`'s spell or permanent deals to a creature (or other permanent), after replacement and prevention. */
   private damagePerm(from: PlayerState, src: SimCard | null, srcPerm: Perm | null, perm: Perm, amount: number, combat = false): number {
-    const dealt = this.kindsInGame.has('damageMod') ? this.damageAfter(from, src, srcPerm, perm, amount, combat) : amount;
+    const dealt = this.kindsInGame.has('damageMod') || this.kindsInGame.has('darkness') || this.kindsInGame.has('betrayer') || this.players[perm.seat].pariahTurn ? this.damageAfter(from, src, srcPerm, perm, amount, combat) : amount;
     this.noteDamaged(from.seat, perm, dealt);
     return dealt;
   }
@@ -10452,6 +11357,17 @@ export class Game {
 
   /** A regeneration shield replaces being destroyed: tap it, remove its damage, take it out of combat (rule 701.19). */
   private regenerated(perm: Perm): boolean {
+    // Umbra armor (rule 702.89): remove all damage from it and destroy the Aura instead.
+    if (this.anyAttached) {
+      const umbra = this.attachments(perm).find((a) => a.card.effects.some((e) => e.kind === 'equip' && e.umbra && (!e.whileOpposed || a.seat === perm.seat)));
+      if (umbra) {
+        perm.damage = 0;
+        perm.deathtouched = false;
+        this.say(`${umbra.card.name} is destroyed instead of ${perm.card.name} (umbra armor).`);
+        this.removePerm(umbra, 'graveyard');
+        return true;
+      }
+    }
     const i = perm.tempKw.indexOf('regenerate');
     if (i === -1) return false;
     perm.tempKw.splice(i, 1);
@@ -10469,7 +11385,12 @@ export class Game {
   private extraTriggers(p: PlayerState, src: Perm, effects: Effect[]): number {
     let n = 0;
     for (const q of p.battlefield) for (const e of q.card.effects) {
-      if (e.kind !== 'triggerDoubler' || e.when !== 'static') continue;
+      if (e.kind !== 'triggerDoubler' || e.when !== 'static' || e.landfall) continue;
+      // The Masamune: the equipped creature's abilities that a creature dying sets off.
+      if (e.hostDies) {
+        if (q.attachedTo === src.id && effects.some((f) => f.when === 'creatureDies')) n++;
+        continue;
+      }
       if (e.other && q === src) continue;
       if (e.attack) {
         // Firebender Ascension: a counter for each ability an attacking creature sets off, then copies from four counters on.
@@ -10573,6 +11494,8 @@ export class Game {
     for (const q of this.alivePlayers()) for (const perm of q.battlefield) {
       const hits = perm.card.effects.filter((e) => {
         if (e.when !== 'playerAttacks') return false;
+        // "Whenever an opponent attacks you with two or more creatures" (Trouble in Pairs).
+        if (e.scope === 'self') return by !== q && attackers.filter((a) => a.attacking === q.seat).length >= (e.minAttackers ?? 1);
         if (e.minAttackers && attackers.length < e.minAttackers) return false;
         // "One of your opponents": someone other than the watcher was attacked; "an opponent attacks another of your opponents": and the attacker is an opponent too.
         if (e.scope === 'opponents' && (by === q || !attackers.some((a) => a.attacking !== q.seat))) return false;
@@ -10742,7 +11665,7 @@ export class Game {
         if (!hits) this.hitBy.set(d.to.seat, (hits = new Set()));
         if (!hits.size || !damagedNow.has(d.to.seat)) {
           damagedNow.add(d.to.seat);
-          if (this.kindsInGame.has('when:combatDamagedYou')) this.fire(d.to, 'combatDamagedYou');
+          if (this.kindsInGame.has('when:combatDamagedYou')) this.fire(d.to, 'combatDamagedYou', d.amount, d.from.seat);
         }
         hits.add(d.from.id);
         // Tandem Lookout: a paired creature draws when it deals damage to an opponent.
@@ -11321,6 +12244,12 @@ export function matchesFilter(card: SimCard, filter: CastFilter): boolean {
     case 'creatureOrPlaneswalker': return card.isCreature || card.isPlaneswalker;
     // Colorless: no colored mana symbols in its cost.
     case 'colorless': return card.cost.pips.every((pip) => pip.every((m) => m === 'C'));
+    case 'land': return card.isLand;
+    case 'noncreatureNonland': return !card.isCreature && !card.isLand;
+    case 'aura': return /\bAura\b/.test(card.typeLine);
+    case 'outlaw': return /\b(Assassin|Mercenary|Pirate|Rogue|Warlock)\b/.test(card.typeLine);
+    // A spell that targets a creature: an Aura, or an instant or sorcery whose effect is aimed at one.
+    case 'targetsCreature': return /\bAura\b/.test(card.typeLine) || ((card.isInstant || card.isSorcery) && card.effects.some((e) => e.kind === 'pump' || e.kind === 'removal' || e.kind === 'counters' || e.kind === 'protect'));
   }
 }
 
@@ -11455,6 +12384,37 @@ function specialToken(e: Extract<Effect, { kind: 'tokens' }>): SimCard {
     tokenCache.set(key, card);
   }
   return card;
+}
+
+/** A Powerstone token (rule 111.10i). Its mana is spent like any other colorless mana. */
+let powerstone: SimCard | undefined;
+function powerstoneCard(): SimCard {
+  return (powerstone ??= {
+    name: 'Powerstone token',
+    cost: { generic: 0, pips: [], x: 0, life: 0 },
+    cmc: 0,
+    typeLine: 'Token Artifact — Powerstone',
+    isLand: false, isCreature: false, isArtifact: true, isEnchantment: false, isPlaneswalker: false,
+    isInstant: false, isSorcery: false, isLegendary: false, isBasic: false,
+    power: 0, toughness: 0, keywords: [], effects: [{ kind: 'mana', amount: 1, colors: ['C'], when: 'activated' } as Effect],
+    value: 1,
+    modeled: true,
+    notes: [],
+  });
+}
+
+/** The card types on a card (rule 205.2a). */
+function cardTypes(card: SimCard): string[] {
+  const out: string[] = [];
+  if (card.isLand) out.push('land');
+  if (card.isCreature) out.push('creature');
+  if (card.isArtifact) out.push('artifact');
+  if (card.isEnchantment) out.push('enchantment');
+  if (card.isPlaneswalker) out.push('planeswalker');
+  if (card.isInstant) out.push('instant');
+  if (card.isSorcery) out.push('sorcery');
+  if (/\bBattle\b/.test(card.typeLine)) out.push('battle');
+  return out;
 }
 
 function tokenCard(power: number, toughness: number, keywords: string[], subtypes: string[] = []): SimCard {

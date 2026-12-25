@@ -7,6 +7,7 @@
 
 import type { ExileEffect } from './typesExile';
 import type { AmountFrom, ExactEffect } from './typesExact';
+import type { DeckEffect } from './typesDecks';
 
 export type Color = 'W' | 'U' | 'B' | 'R' | 'G';
 export const COLORS: Color[] = ['W', 'U', 'B', 'R', 'G'];
@@ -84,13 +85,16 @@ export type Trigger =
   | 'ninjutsu' // you activate a ninjutsu ability (Satoru Umezawa)
   | 'combatDamagedYou' // one or more creatures deal combat damage to you (Witch-king of Angmar)
   | 'defenderBlocks' // a creature you control with defender blocks (Perimeter Captain)
+  | 'opponentLandfall' // a land enters under an opponent's control (Burgeoning, Polluted Bonds); "that player" is its controller
+  | 'sacrificeTreasure' // you sacrifice a Treasure (Captain Lannery Storm)
+  | 'noncombatDamage' // a source you control deals noncombat damage to an opponent; x = how much, "that player" is the opponent
   | 'static'; // always on while the permanent is on the battlefield
 
 /** Which creature a creature-based trigger watches. */
 /** 'attached': the creature this Equipment or Aura is on. 'all': creatures of every player. 'opponents': only opponents' creatures. */
 export type TriggerScope = 'self' | 'any' | 'oneOrMore' | 'attached' | 'all' | 'opponents';
 
-export type CastFilter = 'any' | 'noncreature' | 'instantSorcery' | 'creature' | 'artifact' | 'enchantment' | 'mutate' | 'creatureOrPlaneswalker' | 'colorless' | /** "An artifact, instant, or sorcery spell" (Jin-Gitaxias). */ 'artifactInstantSorcery' | 'flash' | /** Artifact or creature cards (Thran Vigil's graveyard watch). */ 'artifactOrCreature';
+export type CastFilter = 'any' | 'noncreature' | 'instantSorcery' | 'creature' | 'artifact' | 'enchantment' | 'mutate' | 'creatureOrPlaneswalker' | 'colorless' | /** "An artifact, instant, or sorcery spell" (Jin-Gitaxias). */ 'artifactInstantSorcery' | 'flash' | /** Artifact or creature cards (Thran Vigil's graveyard watch). */ 'artifactOrCreature' | /** Discard triggers: a land card, or a noncreature, nonland card (Surly Badgersaur). */ 'land' | 'noncreatureNonland' | /** An Aura spell (Pearl-Ear). */ 'aura' | /** An Assassin, Mercenary, Pirate, Rogue or Warlock spell (Discreet Retreat). */ 'outlaw' | /** A spell that targets a creature (Killian). */ 'targetsCreature';
 
 /** Conditions checked exactly (rule 603.4): see conditions.ts. */
 export type Cond =
@@ -109,7 +113,21 @@ export type Cond =
   /** Your turn (Thran Vigil). */
   | { k: 'yourTurn' }
   /** Pollywog Prodigy: the spell that set it off has mana value less than the source's power. */
-  | { k: 'spellBelowPower' };
+  | { k: 'spellBelowPower' }
+  /** Delirium: four or more card types among cards in your graveyard. */
+  | { k: 'delirium' }
+  /** Descend N: N or more permanent cards in your graveyard. */
+  | { k: 'descend'; min: number }
+  /** You control `min` or more lands (Case of the Locked Hothouse). */
+  | { k: 'yourLands'; min: number }
+  /** The source is attached to a creature (The Reality Chip). */
+  | { k: 'attached' }
+  /** The source is modified: it has a counter on it, or is equipped or enchanted by an Aura its controller controls (rule 700.9). */
+  | { k: 'modified' }
+  /** Your life total is at most half your starting life total. */
+  | { k: 'halfLife' }
+  /** The source attacked on its controller's last turn (inspired, checked at the upkeep it untaps in: Daring Thief). */
+  | { k: 'srcAttacked' };
 
 export type RemovalTarget = 'creature' | 'permanent' | 'noncreature' | 'artifactEnchantment' | 'planeswalker' | 'land' | 'nonbasicLand';
 /** `proteus`: put on the bottom of its owner's library; its controller reveals until a creature card and puts that onto the battlefield (Proteus Staff). */
@@ -180,6 +198,12 @@ export type Effect = EffectBody & {
   minAttackers?: number;
   /** The number this effect uses is worked out as it resolves (cardRulesExact.ts): its n, amount, or +X/+X. `xTimes` multiplies it. */
   amountFrom?: AmountFrom;
+  /** Attack triggers of scope 'any': only attackers with this keyword (J. Jonah Jameson), not of this creature type (Winota), or only your commander (Tome of Legends; creature-enters triggers too). */
+  attackerKw?: string;
+  attackerNot?: string;
+  commanderOnly?: boolean;
+  /** Attack triggers of scope 'any': only a creature that attacks alone (Seifer Almasy). */
+  alone?: boolean;
   /** "You may pay {N}. If you do, ...": paid as it resolves, or this part does nothing (rule 118.12). */
   mayPay?: number;
   /** "Up to X target ..." / "any number of target ...": the spell chooses up to X (or any number of) different targets for this effect (rule 601.2c). */
@@ -209,12 +233,21 @@ export type Effect = EffectBody & {
     sacOther?: { what: 'food' | 'artifact' | 'permanent' | 'enchantment'; n: number };
     /** "Exile this enchantment": the source is exiled as a cost (not a sacrifice). */
     exileSelf?: boolean;
+    /** "Sacrifice a land" as part of the cost (Zuran Orb). */
+    sacLand?: boolean;
+    /** "Discard your hand" as part of the cost (Null Brooch). */
+    discardHand?: boolean;
+    /** "Activate only once each turn." */
+    once?: boolean;
+    /** "Activate only during your turn." */
+    yourTurn?: boolean;
   };
 };
 
 export type EffectBody =
   | ExileEffect
   | ExactEffect
+  | DeckEffect
   | { kind: 'ramp'; lands: number; toHand: number; tapped: boolean }
   /**
    * energy: each use also costs this many energy counters (Solar Transformer).
@@ -287,7 +320,8 @@ export type EffectBody =
       /** -1/-1 for each poison counter the creature's controller has (Phyresis Outbreak). */ perPoison?: boolean;
       /** Only nonblack creatures (Midnight Banshee). */ nonblack?: boolean;
       /** Only mana value less than the card revealed as it was cast (Calamity of the Titans: the stack item's x). */ belowReveal?: boolean;
-      /** Planeswalkers too. */ walkers?: boolean }
+      /** Planeswalkers too. */ walkers?: boolean;
+      /** Only the other creatures its controller controls (Cinder Giant). */ ownOthers?: boolean }
   /** cmc: only spells with this mana value (Mental Misstep). refund: you get one-shot mana equal to the countered spell's mana value (Mana Drain). */
   | { kind: 'counter'; target: 'any' | 'noncreature' | 'creature'; cmc?: number; refund?: boolean; /** "Counter that spell": the spell that set off this trigger. */ subject?: boolean }
   /** fragile: the token has "when this token becomes the target of a spell, sacrifice it" (Jace's Illusions). */
@@ -321,9 +355,16 @@ export type EffectBody =
   | { kind: 'overrun'; p: number; t: number; trample: boolean; scale?: 'creatures' | 'power'; /** Keywords the team gains this turn. */ grant?: string[]; /** Only creatures of this type ("Wizards you control"). */ subtype?: string }
   /** grant: keywords the creature gains until end of turn ("can't be blocked this turn" is 'unblockable'). */
   /** self: the source itself ("~ gains haste until end of turn"), no target. */
-  | { kind: 'pump'; p: number; t: number; protect: boolean; grant?: string[]; self?: boolean; /** "Double its power": +X/+0 where X is its power as this resolves (p is the bots' estimate). */ doublePower?: boolean; /** Then tap the source (Witch-king of Angmar). */ tapSelf?: boolean }
+  | { kind: 'pump'; p: number; t: number; protect: boolean; grant?: string[]; self?: boolean; /** "It gets ...": the creature the trigger is about (the attacker), not the source (Fervent Charge). */ subject?: boolean; /** Only an attacking equipped creature may be chosen (Item Shopkeep). */ equipped?: boolean; /** "Double its power": +X/+0 where X is its power as this resolves (p is the bots' estimate). */ doublePower?: boolean; /** Then tap the source (Witch-king of Angmar). */ tapSelf?: boolean }
   /** cost: the equip cost of an Equipment, when the text gives one. */
-  | { kind: 'equip'; p: number; t: number; keywords: string[]; aura: boolean; cost?: ManaCost; /** Control Magic: you control the enchanted creature. */ steal?: boolean; /** The enchanted permanent loses all abilities: a vanilla creature of `lockSize` (Amphibian Downpour) or a land that taps for {C} (Imprisoned in the Moon). */ lock?: 'blank' | 'land'; lockSize?: { p: number; t: number }; /** Reconfigure (rule 702.151): a creature that can attach itself, and isn't a creature while attached (Razorfield Ripper). */ reconfigure?: boolean }
+  | { kind: 'equip'; p: number; t: number; keywords: string[]; aura: boolean; cost?: ManaCost; /** Control Magic: you control the enchanted creature. */ steal?: boolean; /** The enchanted permanent loses all abilities: a vanilla creature of `lockSize` (Amphibian Downpour) or a land that taps for {C} (Imprisoned in the Moon). */ lock?: 'blank' | 'land'; lockSize?: { p: number; t: number }; /** Reconfigure (rule 702.151): a creature that can attach itself, and isn't a creature while attached (Razorfield Ripper). */ reconfigure?: boolean;
+      /** An Aura meant for an opponent's creature (Pacifism): bots enchant the biggest threat. */ hostile?: boolean;
+      /** "Its activated abilities can't be activated" (Arrest), 'nonMana': "unless they're mana abilities" (Faith's Fetters). */ noAbilities?: 'all' | 'nonMana';
+      /** Dog Umbra: the keywords apply only while another player controls the enchanted creature; otherwise it has umbra armor. */ whileOpposed?: boolean;
+      /** Umbra armor (rule 702.89): if the enchanted creature would be destroyed, remove all damage from it and destroy this Aura instead. */ umbra?: boolean;
+      /** "Is goaded": the enchanted creature is goaded by the Aura's controller while it stays (Redemption Arc). */ goaded?: boolean;
+      /** Keywords the equipped creature has only while it is attacking (The Masamune). */ whileAttacking?: string[];
+      /** "Activate only once each turn" on the equip ability (Dark Knight's Greatsword). */ once?: boolean }
   /** all: every permanent you control. player: you can't lose life either, until your next turn. */
   | { kind: 'protect'; all?: boolean; player?: boolean; /** Undying Malice, Not Dead After All: instead of protection, it returns tapped if it dies this turn, with this many +1/+1 counters. */ returns?: number }
   /** gain: life you gain afterwards; -1 = equal to the total life lost. */
@@ -349,7 +390,7 @@ export type EffectBody =
   /** Damage your sources would deal to opponents is prevented and they mill that many instead (The Mindskinner). */
   | { kind: 'damageToMill' }
   /** You may play these cards from your graveyard (Crucible of Worlds: lands; Muldrotha: permanents, one of each type a turn). */
-  | { kind: 'graveyardPlay'; what: 'lands' | 'permanents' | 'artifacts'; lifeCost?: number; /** It enters with a finality counter. */ finality?: boolean }
+  | { kind: 'graveyardPlay'; what: 'lands' | 'permanents' | 'artifacts'; lifeCost?: number; /** It enters with a finality counter. */ finality?: boolean; /** Only one spell each of your turns, of any permanent type (Lurrus, Exploration Broodship). */ once?: boolean; /** Only mana value up to this (Lurrus). */ maxCmc?: number; /** Sacrifice a land as an additional cost (Exploration Broodship). */ sacLand?: boolean }
   /** Grafdigger's Cage: creature cards can't enter from graveyards and nobody casts spells from graveyards. */
   | { kind: 'graveyardLock'; /** Only stops cards entering from graveyards, not casting from them (Soulless Jailer). */ enterOnly?: boolean }
   /** Put the top (or bottom) card of your library into your graveyard; a creature card with power up to the source's goes onto the battlefield (Grenzo). */
@@ -369,9 +410,9 @@ export type EffectBody =
    */
   | { kind: 'etbDoubler'; event?: 'enters' | 'permanentEnters' | 'attack' | 'dies' | 'magecraft' }
   /** Creatures can't attack you unless their controller pays this much for each. */
-  | { kind: 'attackTax'; amount: number; /** Only creatures with counters, `amount` for each counter on them (Nils). */ perCounter?: boolean }
+  | { kind: 'attackTax'; amount: number; /** Only creatures with counters, `amount` for each counter on them (Nils). */ perCounter?: boolean; /** {W/P}: 2 life may be paid instead of each mana (Norn's Annex). */ phyrexian?: boolean }
   /** Each player can't cast more than one spell each turn. */
-  | { kind: 'spellLimit' }
+  | { kind: 'spellLimit'; /** Only its controller is limited (Moderation). Default: every player (Rule of Law). */ who?: 'you' | /** The player its Curse enchants (Curse of Exhaustion). */ 'enchanted' }
   /** Spells cost more: your opponents' (or everyone's, with `all`), optionally only noncreature spells. */
   | { kind: 'spellTax'; amount: number; filter: 'any' | 'noncreature' | 'artifactInstantSorcery'; all?: boolean }
   /** Ankh of Mishra, Zo-Zu: a land entering costs its controller life. */
@@ -506,7 +547,7 @@ export type EffectBody =
   /** Roll this many six-sided dice; each result fires your die-roll triggers. */
   | { kind: 'rollDice'; n: number }
   /** The source has a keyword while a condition holds. */
-  | { kind: 'selfKeyword'; keyword: string; cond: 'halfLife' | 'yourTurn' }
+  | { kind: 'selfKeyword'; keyword: string; cond: 'halfLife' | 'yourTurn' | /** Modified (Obstinate Gargoyle). */ 'modified' | /** You control a Desert (Colossal Rattlewurm's flash). */ 'desert' }
   /** Satya: a token copy of another nontoken creature you control, tapped and attacking; sacrificed at the next end step unless you pay energy equal to its mana value. */
   | { kind: 'copyCreature'; temporary: boolean }
   /** A token copy of another nonlegendary artifact or enchantment; only while you're the monarch when `monarch` (Court of Vantress). */
@@ -597,11 +638,11 @@ export type EffectBody =
    * (Void Winnower); 'overLands': noncreature spells with mana value above their land count (Lavinia); 'graveyard':
    * noncreature spells from graveyards or exile (Soulless Jailer); 'oneNonPhyrexian': one non-Phyrexian spell a turn (Phyrexian Censor).
    */
-  | { kind: 'castLock'; who: 'all' | 'opponents' | 'you'; rule: 'all' | 'yourTurn' | 'sorcerySpeed' | 'evenCmc' | 'overLands' | 'graveyard' | 'oneNonPhyrexian' | /** Codie: no permanent spells. */ 'permanents' }
+  | { kind: 'castLock'; who: 'all' | 'opponents' | 'you'; rule: 'all' | 'yourTurn' | 'sorcerySpeed' | 'evenCmc' | 'overLands' | 'graveyard' | 'oneNonPhyrexian' | /** Codie: no permanent spells. */ 'permanents' | /** Grid Monitor, Steel Golem: no creature spells. */ 'creatures' }
   /** Your opponents can't cast spells this turn (Silence). */
   | { kind: 'silence' }
   /** Static: spells you control can't be countered: all of them (Chimil), spells with flash (Cunning Nightbonder), creature and enchantment spells (Destiny Spinner). */
-  | { kind: 'uncounterable'; filter: 'any' | 'flash' | 'creatureOrEnchantment' }
+  | { kind: 'uncounterable'; filter: 'any' | 'flash' | 'creatureOrEnchantment'; /** Every player's spells (Lier). */ everyone?: boolean }
   /** Static: whenever a player (or an opponent) casts a spell with no mana spent on it, counter it (Vexing Bauble, Lavinia). */
   | { kind: 'counterFree'; who: 'all' | 'opponents' }
   /** Static: creatures lose all abilities (Dress Down), or only non-Horror creatures with slime counters, which are also 2/2 (Sludge Monster). */
@@ -666,7 +707,7 @@ export type EffectBody =
    * unlessCreatures: the rule lifts while its controller controls this many other creatures (Oketra).
  * 'cantAttackOwner': can't attack its owner (Xantcha). 'allAttack': once one of an opponent's creatures attacks, all of theirs must (War's Toll).
    */
-  | { kind: 'combatRule'; rule: 'mustAttack' | 'cantAttack' | 'cantBlock' | 'cantAttackYou' | 'cantAttackOwner' | 'maxAttackers' | 'allAttack'; who: 'self' | 'attached' | 'opponents' | 'all'; n?: number; filter?: { goaded?: boolean; evenMv?: boolean; maxPower?: number; subtype?: string; name?: string; minusCounters?: boolean; weaker?: boolean }; vsYours?: boolean; unlessCreatures?: number; /** Only during extra turns (Medomai). */ extraTurns?: boolean }
+  | { kind: 'combatRule'; rule: 'mustAttack' | 'cantAttack' | 'cantBlock' | 'cantAttackYou' | 'cantAttackOwner' | 'maxAttackers' | 'allAttack' | /** No more than n creatures can block each combat (Silent Arbiter). */ 'maxBlockers'; who: 'self' | 'attached' | 'opponents' | 'all'; n?: number; filter?: { goaded?: boolean; evenMv?: boolean; maxPower?: number; subtype?: string; name?: string; minusCounters?: boolean; weaker?: boolean; /** With flying, or without it (Sandwurm Convergence, Form of the Dragon). */ flying?: boolean; /** Power greater than the cards in the source's controller's hand (Ensnaring Bridge). */ overHand?: boolean; /** Enchanted by an Aura the source's controller controls (Eriette). */ enchantedByYou?: boolean }; /** maxAttackers: the whole combat, not only attacks on the source's controller (Silent Arbiter). */ global?: boolean; vsYours?: boolean; unlessCreatures?: number; /** Only during extra turns (Medomai). */ extraTurns?: boolean }
   /** Creatures your opponents control attack each combat if able, this turn ('turn') or until your next turn ('yourNextTurn') (Bident of Thassa, The Akroan War). */
   | { kind: 'forceAttack'; until: 'turn' | 'yourNextTurn' }
   /** Until your next turn, creatures can't attack you unless their controller pays this much for each (Summon: Yojimbo). */
@@ -674,7 +715,7 @@ export type EffectBody =
   /** Target creature can't attack and/or can't block this turn (Endbringer, Zirda). */
   | { kind: 'pacify'; attack: boolean; block: boolean }
   /** Suspect target creature (rule 701.60): it has menace and can't block for as long as it's suspected. thenGoad: then goad all suspected creatures (Nelly Borca). */
-  | { kind: 'suspect'; thenGoad?: boolean }
+  | { kind: 'suspect'; thenGoad?: boolean; /** "If it's suspected, exile it. Otherwise, suspect it" (Agrus Kos). */ exileSuspected?: boolean }
   /** Static: whenever a goaded creature attacks, it deals this much damage to its controller (Vengeful Ancestor). */
   | { kind: 'goadPunish'; n: number }
   /** Return the blocked creature that set this off to its owner's hand (Grazilaxx). */
@@ -745,7 +786,8 @@ export type EffectBody =
    */
   | {
     kind: 'damageMod'; op: 'plus' | 'times' | 'toPower' | 'prevent' | 'preventHalf'; n: number;
-    from: 'yours' | 'otherYours' | 'any'; to: 'opponents' | 'opponentPlayers' | 'any' | 'you' | 'self' | 'otherCreatures' | 'attackers' | 'attached';
+    from: 'yours' | 'otherYours' | 'any' | /** Creatures you control (Statecraft). */ 'yourCreatures' | /** Instant and sorcery spells you control (Pyromancer's Swath). */ 'yourSpells'; to: 'opponents' | 'opponentPlayers' | 'any' | 'you' | 'self' | 'otherCreatures' | 'attackers' | 'attached' | /** Creatures you control (Statecraft). */ 'yourCreatures';
+    /** Only combat damage. */ combat?: boolean;
     /** Only damage from a source of this color ("a red source you control"). */ color?: Color;
     /** Only noncombat damage. */ noncombat?: boolean;
     /** Only creatures of these types (Valley Flamecaller), or with a +1/+1 counter (Uncivil Unrest). */ subtypes?: string[]; withCounter?: boolean;
@@ -793,7 +835,7 @@ export type EffectBody =
    * (Annie Joins Up), colorless permanents (Echoes of Eternity), creatures with power 2 or less (Delney).
    */
   | {
-    kind: 'triggerDoubler'; subtypes?: string[]; chosenType?: boolean; legendary?: boolean; colorless?: boolean; maxPower?: number; other?: boolean;
+    kind: 'triggerDoubler'; /** Only abilities a land entering sets off (Ancient Greenwarden). */ landfall?: boolean; /** Only abilities of the equipped creature that a creature dying sets off (The Masamune). */ hostDies?: boolean; subtypes?: string[]; chosenType?: boolean; legendary?: boolean; colorless?: boolean; maxPower?: number; other?: boolean;
     /** Firebender Ascension: only abilities a creature attacking sets off; each one puts a charge counter on the source, and they trigger again once it has `charged` counters. */
     attack?: boolean; charged?: number;
   }
@@ -983,6 +1025,8 @@ export interface GraveyardUse {
   token?: boolean;
   sorcery?: boolean;
   sacCreature?: boolean;
+  /** "Exile this card from your graveyard: ...": the card is exiled and these happen (Colossal Rattlewurm). */
+  effects?: Effect[];
   /** Token copies made with eternalize are 4/4. */
   size?: number;
 }
@@ -1062,7 +1106,7 @@ export interface SimCard {
   /** Persist (returns with a -1/-1 counter) or undying (with a +1/+1 counter) when it dies without one. */
   persist?: 'persist' | 'undying';
   /** "As an additional cost to cast this spell": sacrifice a permanent of this kind and/or discard cards. */
-  extraCost?: { sacrifice?: 'creature' | 'artifact' | 'artifactOrCreature'; discard?: number; either?: boolean };
+  extraCost?: { sacrifice?: 'creature' | 'artifact' | 'artifactOrCreature' | 'land'; discard?: number; either?: boolean };
   /** Saga: the last chapter. It is sacrificed once that chapter has resolved (rule 714.4). */
   saga?: number;
   /** Class: the cost of each level after the first and the abilities it adds (rule 716). */
@@ -1094,6 +1138,8 @@ export interface SimCard {
     impending?: number;
     /** Prowl (702.76): only if a Rogue of yours dealt combat damage to a player this turn. */
     prowl?: boolean;
+    /** Bestow (702.103): cast as an Aura with enchant creature; it is a creature again once it is no longer attached. `effects` is what it does as an Aura. */
+    bestow?: boolean;
     /** Emerge (702.119): sacrifice a creature (or an artifact), and the cost is reduced by its mana value. */
     emerge?: 'creature' | 'artifact';
     /** What the spell does when cast this way, when that differs (prowl: "if this spell's prowl cost was paid"). */
