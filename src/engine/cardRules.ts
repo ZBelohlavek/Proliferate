@@ -30,6 +30,7 @@ import { LAND_RULES } from './cardRulesLands';
 import { LATE_RULES } from './cardRulesLate';
 import { FINAL_RULES } from './cardRulesFinal';
 import { EXACT_RULES } from './cardRulesExact';
+import { DECK_RULES } from './cardRulesDecks';
 
 export interface CardRule {
   text?: string;
@@ -37,6 +38,10 @@ export interface CardRule {
   add?: Effect[];
   notes?: string[];
   keywords?: string[];
+  /** Other card fields the rule sets: an alternative cost (bestow), an additional cost, a graveyard ability. */
+  set?: Partial<SimCard>;
+  /** Effects added to a Class level (Druid Class level 3). */
+  levels?: Record<number, Effect[]>;
   why: string;
 }
 
@@ -199,6 +204,7 @@ export const CARD_RULES: Record<string, CardRule> = {
   // --- The last rules-bending cards (cardRulesFinal.ts) -------------------------------------
   ...FINAL_RULES,
   ...EXACT_RULES,
+  ...DECK_RULES,
 };
 
 /** Apply a card's own rule to what the reader made of it. The caller re-derives `modeled` and `value`. */
@@ -210,6 +216,8 @@ export function applyCardRule(card: SimCard, rule: CardRule): void {
   }
   if (rule.add) card.effects.push(...rule.add.map((e) => ({ ...e })));
   if (rule.notes) card.notes.push(...rule.notes);
+  if (rule.set) Object.assign(card, rule.set);
+  if (rule.levels) for (const level of card.levels ?? []) if (rule.levels[level.level]) level.effects.push(...rule.levels[level.level]);
   card.unread = undefined;
   card.ruled = rule.why;
   card.notes.push(`Own rule: ${rule.why}`);

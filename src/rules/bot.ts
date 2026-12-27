@@ -873,7 +873,7 @@ export class Bot implements Agent {
         // and evoke is only worth it for what the creature does as it enters.
         const alt = a.card.altCost!;
         // Prowl is its own reward (Notorious Throng's extra turn); emerge only eats a token or something small.
-        const always = alt.prowl || (alt.emerge && g.emergeFodder(p, a.card).some((q) => !q.isCommander && (q.token || q.card.value < 2.5)));
+        const always = (alt.bestow && p.battlefield.some((q) => q.card.isCreature && !q.sick)) || alt.prowl || (alt.emerge && g.emergeFodder(p, a.card).some((q) => !q.isCommander && (q.token || q.card.value < 2.5)));
         if (alt.pitch || alt.returnIslands || (normal && !always)) continue;
         if ((alt.evoke || alt.warp) && !a.card.effects.some((e) => e.when === 'resolve')) continue;
         // Blitz: a hasty attacker that draws a card when it dies, before combat.
@@ -891,6 +891,8 @@ export class Bot implements Agent {
       if (!a.kick && a.card.kicker && (!a.card.kicker.as || a.card.kicker.as === 'entwine') && !a.card.kicker.multi && !a.card.kicker.offspring && !a.card.kicker.cost.x && (a.card.isInstant || a.card.isSorcery) && g.round < 8) continue;
       // Dread Return's flashback costs three creatures: only for something much better than them.
       if (a.from === 'graveyard' && a.card.casting?.flashbackSac && !this.flashbackSacWorth(g, p, a.card)) continue;
+      // Beam me up returns a creature to hand: only when a cheap creature, or one that does something as it enters, can go back.
+      if (a.from === 'graveyard' && a.card.casting?.flashbackBounce && !g.beamFodder(p).some((q) => !q.token && !q.isCommander && (q.card.cmc <= 2 || q.card.effects.some((e) => e.when === 'resolve')))) continue;
       // Everflowing Chalice: worth nothing without a kick.
       if (!a.kick && a.card.kicker?.charge) continue;
       // Retrace costs a land card from hand: only once there are lands to spare.
@@ -1055,6 +1057,13 @@ export class Bot implements Agent {
       // Bargain and casualty cost a permanent: only a token, a Treasure-like artifact or something small.
       case 'bargain': return p.battlefield.some((q) => (q.card.isArtifact || q.card.isEnchantment || q.token) && !q.isCommander && (q.token || q.card.value < 2) && !q.landInfo) ? 4 : null;
       case 'casualty': return p.battlefield.some((q) => q.card.isCreature && !q.isCommander && g.power(q) >= (k.casualty ?? 1) && (q.token || q.card.value < 3)) ? 6 : null;
+      // Teamwork taps creatures: free when they couldn't attack anyway (summoning sick, after combat, another player's turn).
+      case 'teamwork': {
+        const crew = g.teamworkCrew(p, k.teamwork ?? 1);
+        if (!crew) return null;
+        const idle = g.activeSeat !== p.seat || g.step === 'main2' || g.step === 'end' || crew.every((q) => q.sick);
+        return idle ? 4 : crew.length <= 1 ? 2 : null;
+      }
       // A gift helps an opponent: worth it for a better spell, never for an extra turn or an 8/8.
       case 'gift': return k.gift === 'extraTurn' || k.gift === 'octopus' ? null : 1.5;
       // Replicate: each copy needs its own use, so only one extra copy per opponent.
@@ -1202,7 +1211,12 @@ export class Bot implements Agent {
     // Grafdigger's Cage and Rest in Peace: worth it against graveyard decks, and not if we are the graveyard deck.
     if ((kinds.has('graveyardLock') || kinds.has('graveyardHate')) && !card.isCreature && this.leansOnGraveyard(p)) return null;
     // Control Magic and lockdown Auras (Amphibian Downpour): worth it on a real threat.
-    const stealAura = card.effects.some((e) => e.kind === 'equip' && (e.steal || e.lock));
+    // Harmless Offering, Wrong Turn: only with something an opponent is worse off for having. Exchanges: only for a real threat.
+    const give = card.effects.find((e) => e.kind === 'donate' && e.when === 'resolve' && e.what !== 'self');
+    if (give && give.kind === 'donate' && spell && !p.battlefield.some((q) => g.burden(q) > 0 && (give.what === 'permanent' || q.card.isCreature))) return null;
+    const swap = card.effects.find((e) => e.kind === 'exchange' && e.when === 'resolve');
+    if (swap && spell && !(g.targetCandidates(p, swap, null) ?? []).some((t) => t.kind === 'perm' && threat(g, g.findPerm(t.id)!) >= 3)) return null;
+    const stealAura = card.effects.some((e) => e.kind === 'equip' && (e.steal || e.lock || e.hostile));
     if (stealAura) return g.opponents(p).some((o) => o.battlefield.some((q) => q.card.isCreature && g.canTarget(p, q) && threat(g, q) >= 4)) ? 75 : null;
     if (isAura(card) && !p.battlefield.some((q) => q.card.isCreature)) return null;
     if (kinds.has('cheat') && spell && !p.hand.some((c) => c.isCreature)) return null;
@@ -1299,7 +1313,7 @@ export class Bot implements Agent {
     const statics = card.effects.filter((e) => e.when !== 'resolve');
     const creatures = p.battlefield.filter((q) => q.card.isCreature).length;
     // Voltron: Equipment and Auras for the commander.
-    if (this.is('voltron') && card.effects.some((e) => e.kind === 'equip' && !e.steal && !e.lock) && creatures > 0) score = Math.max(score, this.voltronHost(p) ? 78 + card.value : 60 + card.value);
+    if (this.is('voltron') && card.effects.some((e) => e.kind === 'equip' && !e.steal && !e.lock && !e.hostile) && creatures > 0) score = Math.max(score, this.voltronHost(p) ? 78 + card.value : 60 + card.value);
     // Go wide: anthems once there is a board to pump, and the token makers that build it.
     if (this.is('tokens')) {
       if (!card.isInstant && !card.isSorcery && statics.some((e) => e.kind === 'anthem') && creatures >= 2) score = Math.max(score, 66 + card.value);
@@ -1610,9 +1624,28 @@ export class Bot implements Agent {
       if (e.activation?.discard && p.hand.length < 4 && !(p.hand.filter((c) => c.isLand).length >= 2 && g.landCount(p) >= 5)) return false;
       // Removing counters from our other permanents: only with some to spare.
       if (e.activation?.removeCounters?.from === 'any' && g.counterPool(p, perm, 'any') < e.activation.removeCounters.n + 2) return false;
+      // A land as the cost (Zuran Orb, Aggressive Mining): only with lands to spare, or for life when it is short.
+      if (e.activation?.sacLand && !(g.landCount(p) >= 6 || (e.kind === 'gainLife' && p.life <= 8))) return false;
       switch (e.kind) {
+        // Giving a permanent away (Zedruu, Bazaar Trader, the Jinxed artifacts, Yes Man): only what hurts whoever has it.
+        case 'donate':
+          if (g.activeSeat !== p.seat) return false;
+          if (e.what === 'self') return g.burden(perm) > 0 || e.charge !== undefined;
+          return p.battlefield.some((q) => q !== perm && g.burden(q) > 0 && (e.what === 'permanent' || q.card.isCreature || q.card.isArtifact));
+        case 'exchange': return (g.targetCandidates(p, e, perm) ?? []).some((t) => t.kind === 'perm' && threat(g, g.findPerm(t.id)!) >= 4);
+        // Cooped Up, Redemption Arc: exile the creature only when it is an opponent's.
+        case 'exileAttached': {
+          const host = perm.attachedTo !== null ? g.findPerm(perm.attachedTo) : null;
+          return !!host && host.seat !== p.seat;
+        }
+        case 'converterCash': return true;
         case 'draw': return p.library.length > 8 || winsOnEmptyDraw(p);
         case 'energy': case 'digPermanent': case 'extraTurn': return true;
+        // Empower Jace, connive, recruit (classifyNewSets.ts): cards and counters, always worth the mana.
+        case 'empower': case 'recruit': return true;
+        case 'connive': return p.library.length > 8;
+        // Blight on ourselves is a drawback: only as part of a bigger ability.
+        case 'blightCreature': return e.who === 'opponents';
         case 'wipe': return this.wipeIsGood(g, p, e, 0);
         // Charge counters: only on something that pays them off in reach (not Fire Nation Turret's fifty).
         case 'charge': return e.target ? p.battlefield.some((q) => q !== perm && q.card.isArtifact && chargeUse(q.card) > 0) : chargeUse(perm.card) > 0;
@@ -1758,6 +1791,7 @@ export class Bot implements Agent {
       case 'removal': case 'steal': case 'tutor': return 3;
       case 'recursion': return Math.max(0, ...g.recursionPool(p, e).filter((r) => r.owner === p).map((r) => Math.min(4, r.card.value / 2)));
       case 'draw': case 'tokens': case 'freeCast': case 'playHidden': return 2;
+      case 'empower': case 'connive': case 'recruit': return 1;
       case 'counters': case 'drain': case 'tokenCopy': return 1;
       case 'mill': return e.n <= 2 && e.who !== 'all' ? -1 : 0;
       case 'gainLife': case 'scry': return -1;
@@ -2007,8 +2041,10 @@ export class Bot implements Agent {
       const seat = this.curseVictim(g, p, d.card, d.candidates.flatMap((t) => (t.kind === 'player' ? [t.seat] : [])));
       return seat === null ? d.candidates[0] : { kind: 'player', seat };
     }
+    // Exchanges: the opponent's permanent worth most.
+    if (e?.kind === 'exchange') return asTarget(bestOf(perms.filter((q) => q.seat !== p.seat), (q) => threat(g, q))) ?? d.candidates[0];
     // Aura spells and Equipment: our best creature.
-    if (e === null && d.card.effects.some((f) => f.kind === 'equip' && (f.steal || f.lock))) {
+    if (e === null && d.card.effects.some((f) => f.kind === 'equip' && (f.steal || f.lock || f.hostile))) {
       const theirs = perms.filter((q) => q.seat !== p.seat);
       return asTarget(bestOf(theirs.length ? theirs : perms, (q) => threat(g, q))) ?? d.candidates[0];
     }
@@ -3249,7 +3285,10 @@ export class Bot implements Agent {
         return top((i) => (perm(i)?.seat === p.seat ? -1000 : perm(i) ? threat(g, perm(i)!) : 0), 1);
       case 'creatureType':
       case 'color':
+      case 'donate':
         return top((i) => d.options[i].value ?? 0, 1);
+      case 'landFromHand':
+        return top((i) => card(i).value, 1);
       case 'giveCard':
         // The card an opponent gets: our least valuable.
         return top((i) => -card(i).value - card(i).cmc * 0.3, 1);

@@ -21,7 +21,27 @@ export type AmountFrom =
   | 'greatestPower' | 'greatestToughness' | 'subjectToughness' | 'srcPower' | 'graveyardSpells' | 'sacrificed' | 'sacrificedMv'
   | 'otherSpellMv' | 'bobbleheads' | 'outlaws' | 'playersAttacked' | 'energy' | 'colorsSpent' | 'artifacts' | 'enchantments' | 'x'
   /** Noncreature spells the player the trigger is about cast this turn (Magebane Lizard). */
-  | 'noncreatureSpells';
+  | 'noncreatureSpells'
+  /** Instant and sorcery spells cast this turn by the player whose turn it is, this one included (Sentinel Tower). */
+  | 'instantSorceryCast'
+  /** Equipped creatures you control (Barret Wallace). */
+  | 'equippedCreatures'
+  /** Permanents you own that your opponents control (Zedruu). */
+  | 'ownedAway'
+  /** Card types among other nonland permanents you control (Loot, the Key to Everything). */
+  | 'otherCardTypes'
+  /** Mana value of the spell that set the trigger off (Smoldering Egg; the mana spent, near enough). */
+  | 'spellMv'
+  /** Charge counters on the source (Jinxed Choker, Yes Man). */
+  | 'charge'
+  /** Auras you control (Eriette). */
+  | 'auras'
+  /** Deserts you control (Desert Warfare), land cards in the last mill (Dune Chanter), +1/+1 counters on the source (Glyph Elemental), Equipment you control (Cloud). */
+  | 'deserts' | 'milledLands' | 'srcCounters' | 'equipment'
+  /** Other attacking creatures you control (Commissar Severina Raine). */
+  | 'otherAttackers'
+  /** Noncombat damage your sources dealt to opponents this turn (Chandra's Incinerator). */
+  | 'noncombatDealt';
 
 export type ExactEffect =
   /** Reveal the top n cards; an opponent splits them into two piles (Fact or Fiction), or into a face-down and a face-up pile (Sauron's Ransom). One pile to hand, the other to the graveyard. */

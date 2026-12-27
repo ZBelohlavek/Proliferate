@@ -1694,6 +1694,12 @@ function matchesFilter(card: SimCard, filter: CastFilter): boolean {
     case 'creatureOrPlaneswalker': return card.isCreature || card.isPlaneswalker;
     // Colorless: no colored mana symbols in its cost.
     case 'colorless': return card.cost.pips.every((pip) => pip.every((m) => m === 'C'));
+    case 'land': return card.isLand;
+    case 'noncreatureNonland': return !card.isCreature && !card.isLand;
+    case 'aura': return /\bAura\b/.test(card.typeLine);
+    case 'outlaw': return /\b(Assassin|Mercenary|Pirate|Rogue|Warlock)\b/.test(card.typeLine);
+    // A spell that targets a creature: an Aura, or an instant or sorcery whose effect is aimed at one.
+    case 'targetsCreature': return /\bAura\b/.test(card.typeLine) || ((card.isInstant || card.isSorcery) && card.effects.some((e) => e.kind === 'pump' || e.kind === 'removal' || e.kind === 'counters' || e.kind === 'protect'));
   }
 }
 
